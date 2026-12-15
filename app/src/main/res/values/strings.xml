@@ -1,0 +1,45 @@
+<resources>
+    <string name="app_name">AutoSpot</string>
+    <string name="accessibility_service_label">AutoSpot Hotspot Engine</string>
+    <string name="accessibility_service_description">Strictly scoped to Android System UI (com.android.systemui). Reads and taps only the Quick Settings Hotspot tile when a configured vehicle Bluetooth audio/calls connection starts or ends. Never reads other apps, text, or personal data.</string>
+    <string name="qs_tile_label">AutoSpot</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_vehicles">Vehicles</string>
+    <string name="nav_diagnostics">Pixel Check</string>
+    <string name="nav_history">History</string>
+
+    <!-- Notification Channels -->
+    <string name="channel_monitor_name">Vehicle Monitor Status</string>
+    <string name="channel_monitor_desc">Ongoing status for active Bluetooth vehicle monitoring and live hotspot session telemetry.</string>
+    <string name="channel_alerts_name">Hotspot Action Alerts</string>
+    <string name="channel_alerts_desc">High-priority prompts when manual hotspot fallback or low-battery guardrail alerts occur.</string>
+
+    <!-- Common Actions -->
+    <string name="action_open_hotspot_settings">Hotspot Settings</string>
+    <string name="action_open_bluetooth_settings">Bluetooth Settings</string>
+    <string name="action_open_app_info">Open App Info</string>
+    <string name="action_open_accessibility">Accessibility Settings</string>
+    <string name="action_open_battery_settings">Battery Settings</string>
+    <string name="action_cancel_grace">Cancel Auto-Off</string>
+    <string name="action_stop_monitor">Pause Monitor</string>
+    <string name="action_toggle_hotspot_on">Turn Hotspot ON</string>
+    <string name="action_toggle_hotspot_off">Turn Hotspot OFF</string>
+    <string name="action_add_vehicle">Add Vehicle</string>
+    <string name="action_run_self_test">Run Live Self-Test</string>
+    <string name="action_clear_history">Clear History</string>
+    <string name="action_save">Save</string>
+    <string name="action_delete">Remove</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_grant_permission">Grant</string>
+
+    <!-- Hero & Branding -->
+    <string name="cd_ev_hero_artwork">Illustration of an electric vehicle connected to a wireless mobile hotspot</string>
+    <string name="cd_hotspot_status_icon">Current Wi-Fi hotspot automation status</string>
+    <string name="cd_vehicle_icon">Configured vehicle profile</string>
+    <string name="cd_battery_icon">Pixel battery and charging guardrail status</string>
+    <string name="cd_diagnostic_status">System optimization check status</string>
+    <string name="cd_delete_session">Delete drive session record</string>
+    <string name="cd_edit_vehicle">Edit vehicle automation rules</string>
+</resources>
