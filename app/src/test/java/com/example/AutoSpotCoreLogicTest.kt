@@ -120,4 +120,47 @@ class AutoSpotCoreLogicTest {
         assertEquals(null, unavailState)
         assertTrue(isUnavail)
     }
+
+    @Test
+    fun hotspotTileMatcherDetectsPixelDeviceCountSubtitlesWhenActive() {
+        val (zeroDevicesOn, zeroUnavail) = HotspotTileMatcher.parseTileActiveState(
+            isChecked = false,
+            isSelected = false,
+            stateDescription = null,
+            text = "Hotspot",
+            contentDescription = null,
+            secondaryTexts = listOf("Hotspot", "0 devices")
+        )
+        assertEquals(true, zeroDevicesOn)
+        assertFalse(zeroUnavail)
+
+        val (noDevicesOn, _) = HotspotTileMatcher.parseTileActiveState(
+            isChecked = false,
+            isSelected = false,
+            stateDescription = null,
+            text = "Hotspot",
+            contentDescription = "Hotspot, No devices",
+            secondaryTexts = listOf("No devices")
+        )
+        assertEquals(true, noDevicesOn)
+
+        val (oneDeviceOn, _) = HotspotTileMatcher.parseTileActiveState(
+            isChecked = false,
+            isSelected = false,
+            stateDescription = null,
+            text = "Hotspot",
+            contentDescription = null,
+            secondaryTexts = listOf("Hotspot", "1 device")
+        )
+        assertEquals(true, oneDeviceOn)
+
+        val (indeterminate, _) = HotspotTileMatcher.parseTileActiveState(
+            isChecked = false,
+            isSelected = false,
+            stateDescription = null,
+            text = "Hotspot",
+            contentDescription = "Hotspot"
+        )
+        assertEquals(null, indeterminate)
+    }
 }

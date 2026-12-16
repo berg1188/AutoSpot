@@ -93,14 +93,20 @@ fun DashboardScreen(
 
     val accentColor = when (live.phase) {
         AutomationPhase.ACTIVE, AutomationPhase.TOGGLING_ON -> semantic.success
-        AutomationPhase.GRACE_COUNTDOWN, AutomationPhase.GUARDRAIL_BLOCKED, AutomationPhase.FALLBACK_REQUIRED -> semantic.warning
+        AutomationPhase.GRACE_COUNTDOWN,
+        AutomationPhase.GUARDRAIL_BLOCKED,
+        AutomationPhase.WAITING_FOR_UNLOCK,
+        AutomationPhase.FALLBACK_REQUIRED -> semantic.warning
         AutomationPhase.IDLE -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     val orbContainer = when (live.phase) {
         AutomationPhase.ACTIVE, AutomationPhase.TOGGLING_ON -> semantic.successContainer
-        AutomationPhase.GRACE_COUNTDOWN, AutomationPhase.GUARDRAIL_BLOCKED, AutomationPhase.FALLBACK_REQUIRED -> semantic.warningContainer
+        AutomationPhase.GRACE_COUNTDOWN,
+        AutomationPhase.GUARDRAIL_BLOCKED,
+        AutomationPhase.WAITING_FOR_UNLOCK,
+        AutomationPhase.FALLBACK_REQUIRED -> semantic.warningContainer
         AutomationPhase.IDLE -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surfaceContainerHighest
     }

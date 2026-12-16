@@ -56,6 +56,7 @@ class VehicleMonitorForegroundService : Service() {
     private var sessionWasCharging: Boolean = false
     private var sessionHotspotAutoToggled: Boolean = false
     private var pendingBlockedVehicleMac: String? = null
+    private var pendingToggleAfterUnlock: Boolean? = null
 
     private var headsetProxy: BluetoothProfile? = null
     private var a2dpProxy: BluetoothProfile? = null
@@ -84,6 +85,9 @@ class VehicleMonitorForegroundService : Service() {
                 Intent.ACTION_BATTERY_CHANGED -> {
                     handleBatteryUpdate()
                 }
+                Intent.ACTION_USER_PRESENT -> {
+                    serviceScope.launch { handleDeviceUnlocked() }
+                }
             }
         }
     }
@@ -99,6 +103,7 @@ class VehicleMonitorForegroundService : Service() {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(systemReceiver, filter, RECEIVER_EXPORTED)
@@ -320,7 +325,9 @@ class VehicleMonitorForegroundService : Service() {
 
                 when (result) {
                     is ToggleResult.Toggled, is ToggleResult.AlreadyInDesiredState -> {
+                        pendingToggleAfterUnlock = null
                         sessionHotspotAutoToggled = true
+                        clearActionAlertNotification()
                         LiveAutomationBus.update {
                             it.copy(
                                 phase = AutomationPhase.ACTIVE,
@@ -333,7 +340,27 @@ class VehicleMonitorForegroundService : Service() {
                             body = overrideNote ?: "Live session active • Battery ${battery.percent}%"
                         )
                     }
+                    is ToggleResult.WaitingForUnlock -> {
+                        pendingToggleAfterUnlock = true
+                        sessionHotspotAutoToggled = false
+                        LiveAutomationBus.update {
+                            it.copy(
+                                phase = AutomationPhase.WAITING_FOR_UNLOCK,
+                                lastOutcomeSummary = result.reason
+                            )
+                        }
+                        updateOngoingNotification(
+                            title = "${profile.displayName} Connected",
+                            body = "Unlock Pixel to start hotspot automatically"
+                        )
+                        postActionAlertNotification(
+                            title = "${profile.displayName} Connected",
+                            body = "Unlock your Pixel — hotspot will turn on automatically.",
+                            includeTetherAction = true
+                        )
+                    }
                     is ToggleResult.FallbackRequired -> {
+                        pendingToggleAfterUnlock = null
                         sessionHotspotAutoToggled = false
                         LiveAutomationBus.update {
                             it.copy(
@@ -445,7 +472,13 @@ class VehicleMonitorForegroundService : Service() {
         telemetryJob = null
 
         val vehicle = activeVehicle
-        if (vehicle != null && triggerHotspotOff) {
+        val wasWaitingForUnlockOn = pendingToggleAfterUnlock == true
+        if (wasWaitingForUnlockOn) {
+            pendingToggleAfterUnlock = null
+            clearActionAlertNotification()
+        }
+
+        if (vehicle != null && triggerHotspotOff && !wasWaitingForUnlockOn) {
             LiveAutomationBus.update {
                 it.copy(
                     phase = AutomationPhase.TOGGLING_OFF,
@@ -456,12 +489,28 @@ class VehicleMonitorForegroundService : Service() {
                 desiredOn = false,
                 reason = "${vehicle.displayName} ${reason.label}"
             )
-            if (result is ToggleResult.FallbackRequired && PixelSystemProbes.isHotspotInterfaceActive()) {
-                postActionAlertNotification(
-                    title = "Turn Off Pixel Hotspot",
-                    body = "${vehicle.displayName} disconnected. Tap to disable hotspot manually.",
-                    includeTetherAction = true
-                )
+            when (result) {
+                is ToggleResult.WaitingForUnlock -> {
+                    pendingToggleAfterUnlock = false
+                    postActionAlertNotification(
+                        title = "Hotspot Auto-Off Queued",
+                        body = "${vehicle.displayName} disconnected. Unlock your Pixel and hotspot will turn off automatically.",
+                        includeTetherAction = true
+                    )
+                }
+                is ToggleResult.FallbackRequired -> {
+                    if (PixelSystemProbes.isHotspotInterfaceActive()) {
+                        postActionAlertNotification(
+                            title = "Turn Off Pixel Hotspot",
+                            body = "${vehicle.displayName} disconnected. Tap to disable hotspot manually.",
+                            includeTetherAction = true
+                        )
+                    }
+                }
+                else -> {
+                    pendingToggleAfterUnlock = null
+                    clearActionAlertNotification()
+                }
             }
         }
 
@@ -540,6 +589,84 @@ class VehicleMonitorForegroundService : Service() {
                 delay(1000L)
             }
         }
+    }
+
+    private suspend fun handleDeviceUnlocked() {
+        val pendingDesiredOn = pendingToggleAfterUnlock ?: return
+        // Give the unlock animation a brief moment to settle before opening Quick Settings
+        delay(450L)
+
+        if (pendingDesiredOn) {
+            val vehicle = activeVehicle ?: run {
+                pendingToggleAfterUnlock = null
+                return
+            }
+            pendingToggleAfterUnlock = null
+            LiveAutomationBus.appendTrace("Pixel unlocked — auto-enabling hotspot for ${vehicle.displayName}")
+            LiveAutomationBus.update { it.copy(phase = AutomationPhase.TOGGLING_ON) }
+
+            val result = HotspotAccessibilityService.requestHotspotToggle(
+                desiredOn = true,
+                reason = "Unlocked while connected to ${vehicle.displayName}"
+            )
+            val battery = PixelSystemProbes.readBatteryTelemetry(this)
+            when (result) {
+                is ToggleResult.Toggled, is ToggleResult.AlreadyInDesiredState -> {
+                    sessionHotspotAutoToggled = true
+                    clearActionAlertNotification()
+                    LiveAutomationBus.update {
+                        it.copy(
+                            phase = AutomationPhase.ACTIVE,
+                            isHotspotActive = true,
+                            lastOutcomeSummary = "Hotspot enabled for ${vehicle.displayName}"
+                        )
+                    }
+                    updateOngoingNotification(
+                        title = "${vehicle.displayName} • Hotspot ON",
+                        body = "Live session active • Battery ${battery.percent}%"
+                    )
+                }
+                is ToggleResult.WaitingForUnlock -> {
+                    pendingToggleAfterUnlock = true
+                    LiveAutomationBus.update { it.copy(phase = AutomationPhase.WAITING_FOR_UNLOCK) }
+                }
+                is ToggleResult.FallbackRequired -> {
+                    LiveAutomationBus.update {
+                        it.copy(
+                            phase = AutomationPhase.FALLBACK_REQUIRED,
+                            lastOutcomeSummary = result.reason
+                        )
+                    }
+                }
+            }
+            AutoSpotTileService.requestRefresh(this)
+        } else {
+            if (activeVehicle != null) {
+                pendingToggleAfterUnlock = null
+                return
+            }
+            pendingToggleAfterUnlock = null
+            LiveAutomationBus.appendTrace("Pixel unlocked — turning off hotspot from completed drive")
+            val result = HotspotAccessibilityService.requestHotspotToggle(
+                desiredOn = false,
+                reason = "Unlocked after vehicle disconnect"
+            )
+            if (result is ToggleResult.WaitingForUnlock) {
+                pendingToggleAfterUnlock = false
+            } else {
+                clearActionAlertNotification()
+                updateOngoingNotification(
+                    title = "AutoSpot Ready",
+                    body = "Waiting for your vehicle to connect"
+                )
+            }
+            AutoSpotTileService.requestRefresh(this)
+        }
+    }
+
+    private fun clearActionAlertNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.cancel(NOTIFICATION_ID_ALERT)
     }
 
     private fun handleBatteryUpdate() {

@@ -56,6 +56,7 @@ class AutoSpotTileService : TileService() {
                 !hasBtPerm -> "Setup needed"
                 live.graceRemainingSeconds != null -> "Off in ${live.graceRemainingSeconds}s"
                 live.phase == AutomationPhase.ACTIVE -> live.connectedVehicleName ?: "Hotspot ON"
+                live.phase == AutomationPhase.WAITING_FOR_UNLOCK -> "Unlock to start"
                 live.phase == AutomationPhase.FALLBACK_REQUIRED -> "Tap for Hotspot"
                 live.phase == AutomationPhase.GUARDRAIL_BLOCKED -> "Battery Guard"
                 live.isMonitorRunning -> "Ready"

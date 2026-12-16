@@ -69,7 +69,7 @@ data class PixelDiagnosticsSnapshot(
 object PixelSystemProbes {
 
     private val tetheringInterfacePrefixes = listOf(
-        "ap0", "ap1", "wlan1", "wlan2", "swlan", "softap", "ap_br_", "rndis", "tether"
+        "ap0", "ap1", "wlan1", "wlan2", "swlan", "softap", "ap_br", "wlan_ap", "rndis", "tether"
     )
 
     fun hasBluetoothConnectPermission(context: Context): Boolean {
@@ -240,6 +240,16 @@ object PixelSystemProbes {
     fun isDeviceLocked(context: Context): Boolean {
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return false
         return km.isKeyguardLocked
+    }
+
+    fun isDeviceSecurelyLocked(context: Context): Boolean {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return false
+        return km.isDeviceLocked
+    }
+
+    fun isScreenInteractive(context: Context): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isInteractive
     }
 
     fun captureDiagnostics(context: Context): PixelDiagnosticsSnapshot {

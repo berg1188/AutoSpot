@@ -190,6 +190,9 @@ class AutoSpotViewModel(
                         val label = if (result.isOn) "ON" else "OFF"
                         _snackbarMessages.tryEmit("Verified: Hotspot is already $label (no tap needed)")
                     }
+                    is ToggleResult.WaitingForUnlock -> {
+                        _snackbarMessages.tryEmit(result.reason)
+                    }
                     is ToggleResult.FallbackRequired -> {
                         _snackbarMessages.tryEmit(result.reason)
                     }

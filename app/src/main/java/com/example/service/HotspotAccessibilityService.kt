@@ -17,12 +17,14 @@ import java.lang.ref.WeakReference
 sealed interface ToggleResult {
     data class Toggled(val nowOn: Boolean) : ToggleResult
     data class AlreadyInDesiredState(val isOn: Boolean) : ToggleResult
+    data class WaitingForUnlock(val reason: String) : ToggleResult
     data class FallbackRequired(val reason: String) : ToggleResult
 }
 
 data class MatchedTileInfo(
     val node: AccessibilityNodeInfo,
     val label: String,
+    val debugStateSummary: String,
     val detectedOn: Boolean?,
     val isUnavailable: Boolean
 )
@@ -56,34 +58,65 @@ object HotspotTileMatcher {
         return hotspotKeywords.any { combined.contains(it) }
     }
 
+    private val deviceCountRegex = Regex("""\b(\d+|no)\s+devices?\b""")
+
     fun parseTileActiveState(
         isChecked: Boolean,
         isSelected: Boolean,
         stateDescription: CharSequence?,
         text: CharSequence?,
-        contentDescription: CharSequence?
+        contentDescription: CharSequence?,
+        secondaryTexts: List<String> = emptyList()
     ): Pair<Boolean?, Boolean> {
-        val allText = listOfNotNull(
-            stateDescription?.toString(),
-            contentDescription?.toString(),
-            text?.toString()
-        ).joinToString(" ").lowercase()
+        val rawSegments = buildList {
+            stateDescription?.toString()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            text?.toString()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            secondaryTexts.forEach { entry ->
+                if (entry.isNotBlank()) add(entry)
+            }
+        }
+        val normalizedSegments = rawSegments.map { it.trim().lowercase() }
+        val splitTokens = normalizedSegments
+            .flatMap { it.split(',', '\n', '•', '|') }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val allText = normalizedSegments.joinToString(" ")
 
         if (allText.contains("unavailable") || allText.contains("disabled by")) {
             return null to true
         }
+
         val stateDesc = stateDescription?.toString()?.trim()?.lowercase().orEmpty()
-        val explicitOff = stateDesc == "off" || stateDesc.startsWith("off,") ||
-            allText.contains(", off") || allText.endsWith(" off")
-        val explicitOn = stateDesc == "on" || stateDesc.startsWith("on,") ||
-            stateDesc.contains("active") || stateDesc.contains("connected") ||
-            allText.contains(", on") || allText.contains("devices connected")
+
+        val explicitOff = stateDesc == "off" ||
+            stateDesc.startsWith("off,") ||
+            splitTokens.any { it == "off" || it == "disabled" || it == "not active" || it == "inactive" } ||
+            allText.contains(", off") ||
+            allText.endsWith(" off")
+
+        // Pixel Quick Settings Hotspot tile displays "0 devices", "No devices", "1 device", etc.
+        // ONLY when the hotspot is actively ON.
+        val hasDeviceCountSubtitle = deviceCountRegex.containsMatchIn(allText)
+
+        val explicitOn = stateDesc == "on" ||
+            stateDesc.startsWith("on,") ||
+            stateDesc.contains("active") ||
+            stateDesc.contains("connected") ||
+            splitTokens.any {
+                it == "on" || it == "active" || it == "enabled" ||
+                    it == "turning on" || it == "sharing"
+            } ||
+            allText.contains(", on") ||
+            allText.endsWith(" on") ||
+            allText.contains("devices connected") ||
+            hasDeviceCountSubtitle
 
         val active: Boolean? = when {
             explicitOn && !explicitOff -> true
             explicitOff && !explicitOn -> false
             isChecked || isSelected -> true
-            else -> false
+            else -> null
         }
         return active to false
     }
@@ -135,9 +168,25 @@ class HotspotAccessibilityService : AccessibilityService() {
             return ToggleResult.AlreadyInDesiredState(isOn = true)
         }
 
+        // Pixel protects the Hotspot Quick Settings tile when screen is asleep or securely locked
+        if (!PixelSystemProbes.isScreenInteractive(this) || PixelSystemProbes.isDeviceSecurelyLocked(this)) {
+            val msg = if (desiredOn) {
+                "Pixel is locked — will start hotspot automatically when unlocked"
+            } else {
+                "Pixel is locked — will turn off hotspot automatically when unlocked"
+            }
+            LiveAutomationBus.appendTrace(msg)
+            return ToggleResult.WaitingForUnlock(msg)
+        }
+
         // Expand Quick Settings directly using standard AOSP/Pixel global action
         val expanded = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
         if (!expanded) {
+            if (PixelSystemProbes.isDeviceLocked(this)) {
+                val msg = "Lock screen blocked Quick Settings — waiting for unlock"
+                LiveAutomationBus.appendTrace(msg)
+                return ToggleResult.WaitingForUnlock(msg)
+            }
             LiveAutomationBus.appendTrace("Could not expand Quick Settings shade", isError = true)
             return ToggleResult.FallbackRequired("System blocked Quick Settings expansion")
         }
@@ -158,13 +207,14 @@ class HotspotAccessibilityService : AccessibilityService() {
 
         if (matched == null) {
             dismissQuickSettingsCleanly()
-            val lockedHint = if (PixelSystemProbes.isDeviceLocked(this)) {
-                "Screen is locked — ensure Hotspot tile is on Page 1 and allowed on lock screen"
-            } else {
-                "Hotspot tile not found — place Pixel Hotspot tile on Page 1 of Quick Settings"
+            if (PixelSystemProbes.isDeviceLocked(this)) {
+                val msg = "Screen is locked — will toggle hotspot automatically once unlocked"
+                LiveAutomationBus.appendTrace(msg)
+                return ToggleResult.WaitingForUnlock(msg)
             }
-            LiveAutomationBus.appendTrace(lockedHint, isError = true)
-            return ToggleResult.FallbackRequired(lockedHint)
+            val hint = "Hotspot tile not found — place Pixel Hotspot tile on Page 1 of Quick Settings"
+            LiveAutomationBus.appendTrace(hint, isError = true)
+            return ToggleResult.FallbackRequired(hint)
         }
 
         if (matched.isUnavailable) {
@@ -174,43 +224,90 @@ class HotspotAccessibilityService : AccessibilityService() {
             return ToggleResult.FallbackRequired(msg)
         }
 
-        val currentTileOn = matched.detectedOn ?: ifaceActive
-        LiveAutomationBus.update { it.copy(hotspotObservedByTile = currentTileOn) }
+        val currentTileOn: Boolean? = when {
+            matched.detectedOn != null -> matched.detectedOn
+            ifaceActive -> true
+            else -> null
+        }
+
+        val stateLabel = when (currentTileOn) {
+            true -> "ON"
+            false -> "OFF"
+            null -> "UNKNOWN"
+        }
         LiveAutomationBus.appendTrace(
-            "Found '${matched.label}' tile (state: ${if (currentTileOn) "ON" else "OFF"})"
+            "Found '${matched.label}' [${matched.debugStateSummary}] → $stateLabel"
         )
 
-        if (currentTileOn == desiredOn) {
+        val isAlreadyInDesiredState = when {
+            desiredOn -> currentTileOn == true
+            else -> currentTileOn == false && !ifaceActive
+        }
+
+        if (isAlreadyInDesiredState) {
             dismissQuickSettingsCleanly()
-            LiveAutomationBus.update { it.copy(isHotspotActive = currentTileOn) }
+            LiveAutomationBus.update {
+                it.copy(
+                    isHotspotActive = desiredOn,
+                    hotspotObservedByTile = desiredOn
+                )
+            }
             LiveAutomationBus.appendTrace("Tile already $actionWord — dismissed shade cleanly")
-            return ToggleResult.AlreadyInDesiredState(isOn = currentTileOn)
+            return ToggleResult.AlreadyInDesiredState(isOn = desiredOn)
+        }
+
+        // Guard against blindly toggling ON during an automatic disconnect if state was truly unknown
+        // and we have no evidence the hotspot was active.
+        val isManualTest = reason.contains("Manual", ignoreCase = true)
+        if (!desiredOn && currentTileOn == null && !ifaceActive && !LiveAutomationBus.state.value.isHotspotActive && !isManualTest) {
+            dismissQuickSettingsCleanly()
+            LiveAutomationBus.appendTrace("Hotspot appears inactive — skipped OFF tap")
+            return ToggleResult.AlreadyInDesiredState(isOn = false)
         }
 
         val clickableTarget = findClickableAncestor(matched.node) ?: matched.node
         val clicked = clickableTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         if (!clicked) {
             dismissQuickSettingsCleanly()
-            val msg = "System rejected click on Hotspot tile (lock screen security may require unlock)"
+            if (PixelSystemProbes.isDeviceLocked(this)) {
+                val msg = "Unlock required to toggle Hotspot — waiting for unlock"
+                LiveAutomationBus.appendTrace(msg)
+                return ToggleResult.WaitingForUnlock(msg)
+            }
+            val msg = "System rejected click on Hotspot tile"
             LiveAutomationBus.appendTrace(msg, isError = true)
             return ToggleResult.FallbackRequired(msg)
         }
 
         LiveAutomationBus.appendTrace("Tapped Hotspot tile → switching $actionWord")
-        delay(550L)
+        delay(650L)
 
+        // If tapping on lock screen triggered a keyguard unlock prompt, queue retry on unlock
+        if (PixelSystemProbes.isDeviceSecurelyLocked(this)) {
+            val msg = "Pixel requested unlock for Hotspot — will retry automatically after unlock"
+            LiveAutomationBus.appendTrace(msg)
+            return ToggleResult.WaitingForUnlock(msg)
+        }
+
+        // Re-check tile state while Quick Settings is still open to verify the toggle took effect
+        val postTapTile = waitForHotspotTile(timeoutMs = 500L)
         val verifiedInterface = PixelSystemProbes.isHotspotInterfaceActive()
-        val finalOn = if (desiredOn) true else verifiedInterface && false
+        val observedAfterTap = postTapTile?.detectedOn ?: if (desiredOn) true else verifiedInterface
+        LiveAutomationBus.appendTrace(
+            "Post-tap check → ${if (observedAfterTap) "ON" else "OFF"}" +
+                (postTapTile?.let { " [${it.debugStateSummary}]" } ?: "")
+        )
+
         LiveAutomationBus.update {
             it.copy(
-                isHotspotActive = desiredOn || verifiedInterface,
-                hotspotObservedByTile = desiredOn
+                isHotspotActive = observedAfterTap,
+                hotspotObservedByTile = observedAfterTap
             )
         }
 
         dismissQuickSettingsCleanly()
         LiveAutomationBus.appendTrace("Dismissed Quick Settings shade cleanly")
-        return ToggleResult.Toggled(nowOn = if (desiredOn) true else finalOn)
+        return ToggleResult.Toggled(nowOn = observedAfterTap)
     }
 
     private suspend fun waitForHotspotTile(timeoutMs: Long): MatchedTileInfo? {
@@ -258,22 +355,32 @@ class HotspotAccessibilityService : AccessibilityService() {
             visited++
             if (HotspotTileMatcher.matchesHotspotLabel(node.text, node.contentDescription)) {
                 val clickable = findClickableAncestor(node) ?: node
-                val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    clickable.stateDescription ?: node.stateDescription
+                val signals = collectTileSubtreeSignals(clickable)
+                val primaryStateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    clickable.stateDescription ?: node.stateDescription ?: signals.stateDescriptions.firstOrNull()
                 } else {
                     null
                 }
                 val (detectedOn, unavailable) = HotspotTileMatcher.parseTileActiveState(
-                    isChecked = clickable.isChecked || node.isChecked,
-                    isSelected = clickable.isSelected || node.isSelected,
-                    stateDescription = stateDesc,
+                    isChecked = clickable.isChecked || node.isChecked || signals.anyChecked,
+                    isSelected = clickable.isSelected || node.isSelected || signals.anySelected,
+                    stateDescription = primaryStateDesc,
                     text = clickable.text ?: node.text,
-                    contentDescription = clickable.contentDescription ?: node.contentDescription
+                    contentDescription = clickable.contentDescription ?: node.contentDescription,
+                    secondaryTexts = signals.allTexts + signals.stateDescriptions
                 )
                 val label = (node.text ?: node.contentDescription ?: "Hotspot").toString()
+                val debugSummary = buildList {
+                    signals.allTexts.distinct().forEach { add(it) }
+                    signals.stateDescriptions.distinct().forEach { if (!contains(it)) add("state=$it") }
+                    if (clickable.isChecked || node.isChecked || signals.anyChecked) add("checked")
+                    if (clickable.isSelected || node.isSelected || signals.anySelected) add("selected")
+                }.joinToString(" | ").ifBlank { "no-subtext" }
+
                 return MatchedTileInfo(
                     node = clickable,
                     label = label,
+                    debugStateSummary = debugSummary,
                     detectedOn = detectedOn,
                     isUnavailable = unavailable
                 )
@@ -283,6 +390,44 @@ class HotspotAccessibilityService : AccessibilityService() {
             }
         }
         return null
+    }
+
+    private data class TileSubtreeSignals(
+        val anyChecked: Boolean,
+        val anySelected: Boolean,
+        val allTexts: List<String>,
+        val stateDescriptions: List<String>
+    )
+
+    private fun collectTileSubtreeSignals(tileRoot: AccessibilityNodeInfo): TileSubtreeSignals {
+        var anyChecked = false
+        var anySelected = false
+        val texts = mutableListOf<String>()
+        val stateDescs = mutableListOf<String>()
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(tileRoot)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 24) {
+            val current = queue.removeFirst()
+            visited++
+            if (current.isChecked) anyChecked = true
+            if (current.isSelected) anySelected = true
+            current.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { texts.add(it) }
+            current.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { texts.add(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                current.stateDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { stateDescs.add(it) }
+            }
+            for (i in 0 until current.childCount) {
+                current.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return TileSubtreeSignals(
+            anyChecked = anyChecked,
+            anySelected = anySelected,
+            allTexts = texts,
+            stateDescriptions = stateDescs
+        )
     }
 
     private fun findClickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {

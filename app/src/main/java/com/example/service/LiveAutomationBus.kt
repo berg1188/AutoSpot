@@ -17,6 +17,7 @@ enum class AutomationPhase(val label: String) {
     GRACE_COUNTDOWN("Disconnect Grace"),
     TOGGLING_OFF("Disabling Hotspot"),
     GUARDRAIL_BLOCKED("Paused by Guardrail"),
+    WAITING_FOR_UNLOCK("Unlock to Start"),
     FALLBACK_REQUIRED("Action Required")
 }
 
