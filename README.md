@@ -58,8 +58,13 @@ Requires **JDK 21** and the **Android SDK** (API 36).
 git clone <repository-url>
 cd AutoSpot
 
-# Restore the included debug signing keystore (if not already present)
-base64 -d debug.keystore.base64 > debug.keystore
+# Generate a local debug keystore if one is not already present
+if [ ! -f debug.keystore ]; then
+  keytool -genkeypair -noprompt -keystore debug.keystore \
+    -storepass android -alias androiddebugkey -keypass android \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US"
+fi
 
 # Run unit & Robolectric tests
 ./gradlew :app:testDebugUnitTest
