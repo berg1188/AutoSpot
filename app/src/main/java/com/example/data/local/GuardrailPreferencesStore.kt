@@ -16,7 +16,7 @@ private val Context.autoSpotDataStore: DataStore<Preferences> by preferencesData
 )
 
 data class GuardrailSettings(
-    val monitoringEnabled: Boolean = false,
+    val monitoringEnabled: Boolean = true,
     val globalBatteryFloorPercent: Int = 20,
     val overrideFloorWhenCharging: Boolean = true,
     val autoDisableOnDisconnect: Boolean = true,
@@ -43,7 +43,7 @@ class GuardrailPreferencesStore(private val context: Context) {
 
     val settingsFlow: Flow<GuardrailSettings> = context.autoSpotDataStore.data.map { prefs ->
         GuardrailSettings(
-            monitoringEnabled = prefs[Keys.MONITORING_ENABLED] ?: false,
+            monitoringEnabled = prefs[Keys.MONITORING_ENABLED] ?: true,
             globalBatteryFloorPercent = prefs[Keys.GLOBAL_BATTERY_FLOOR] ?: 20,
             overrideFloorWhenCharging = prefs[Keys.OVERRIDE_WHEN_CHARGING] ?: true,
             autoDisableOnDisconnect = prefs[Keys.AUTO_DISABLE_ON_DISCONNECT] ?: true,

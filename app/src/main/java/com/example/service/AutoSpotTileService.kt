@@ -58,7 +58,7 @@ class AutoSpotTileService : TileService() {
                 live.phase == AutomationPhase.ACTIVE -> live.connectedVehicleName ?: "Hotspot ON"
                 live.phase == AutomationPhase.FALLBACK_REQUIRED -> "Tap for Hotspot"
                 live.phase == AutomationPhase.GUARDRAIL_BLOCKED -> "Battery Guard"
-                live.isMonitorRunning -> "Armed"
+                live.isMonitorRunning -> "Ready"
                 else -> "Paused"
             }
         }

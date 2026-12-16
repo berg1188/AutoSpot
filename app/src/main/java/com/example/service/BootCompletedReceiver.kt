@@ -21,7 +21,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
             try {
                 val app = context.applicationContext as? AutoSpotApplication ?: return@launch
                 val settings = app.preferencesStore.getSettingsOnce()
-                if (settings.monitoringEnabled && PixelSystemProbes.hasBluetoothConnectPermission(context)) {
+                val hasEnabledVehicle = app.repository.getAllVehiclesOnce().any { it.isEnabled }
+                if (settings.monitoringEnabled && hasEnabledVehicle && PixelSystemProbes.hasBluetoothConnectPermission(context)) {
                     VehicleMonitorForegroundService.start(context.applicationContext)
                 }
             } catch (_: Exception) {

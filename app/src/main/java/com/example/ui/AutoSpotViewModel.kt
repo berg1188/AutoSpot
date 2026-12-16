@@ -130,6 +130,20 @@ class AutoSpotViewModel(
                 chargingSource = battery.sourceLabel
             )
         }
+        ensureMonitoringArmedIfDesired()
+    }
+
+    private fun ensureMonitoringArmedIfDesired() {
+        viewModelScope.launch {
+            if (LiveAutomationBus.state.value.isMonitorRunning) return@launch
+            if (!PixelSystemProbes.hasBluetoothConnectPermission(appContext)) return@launch
+            val settings = repository.preferences.getSettingsOnce()
+            if (!settings.monitoringEnabled) return@launch
+            val hasEnabledVehicle = repository.getAllVehiclesOnce().any { it.isEnabled }
+            if (hasEnabledVehicle) {
+                VehicleMonitorForegroundService.start(appContext)
+            }
+        }
     }
 
     fun setMonitoringEnabled(enabled: Boolean) {
@@ -143,11 +157,11 @@ class AutoSpotViewModel(
                 }
                 repository.preferences.setMonitoringEnabled(true)
                 VehicleMonitorForegroundService.start(appContext)
-                _snackbarMessages.tryEmit("AutoSpot vehicle monitor armed")
+                _snackbarMessages.tryEmit("Auto-start enabled")
             } else {
                 repository.preferences.setMonitoringEnabled(false)
                 VehicleMonitorForegroundService.stop(appContext)
-                _snackbarMessages.tryEmit("AutoSpot monitor paused")
+                _snackbarMessages.tryEmit("Auto-start paused")
             }
         }
     }
@@ -198,6 +212,7 @@ class AutoSpotViewModel(
                 )
             )
             _snackbarMessages.tryEmit("Added ${device.name} to AutoSpot")
+            ensureMonitoringArmedIfDesired()
         }
     }
 
@@ -216,6 +231,7 @@ class AutoSpotViewModel(
                 )
             )
             _snackbarMessages.tryEmit("Saved vehicle profile: $trimmedName")
+            ensureMonitoringArmedIfDesired()
         }
     }
 
@@ -229,6 +245,7 @@ class AutoSpotViewModel(
     fun toggleVehicleEnabled(profile: VehicleProfile, enabled: Boolean) {
         viewModelScope.launch {
             repository.updateVehicle(profile.copy(isEnabled = enabled))
+            if (enabled) ensureMonitoringArmedIfDesired()
         }
     }
 

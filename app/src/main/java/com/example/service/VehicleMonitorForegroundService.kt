@@ -147,6 +147,9 @@ class VehicleMonitorForegroundService : Service() {
             }
             else -> {
                 startInForegroundMode()
+                serviceScope.launch {
+                    repository.preferences.setMonitoringEnabled(true)
+                }
                 probeCurrentlyConnectedVehicles()
                 return START_STICKY
             }
@@ -168,8 +171,8 @@ class VehicleMonitorForegroundService : Service() {
             )
         }
         val notification = buildOngoingNotification(
-            title = "AutoSpot Armed",
-            body = "Listening for configured vehicle Bluetooth audio & calls"
+            title = "AutoSpot Ready",
+            body = "Waiting for your vehicle to connect"
         )
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -366,8 +369,8 @@ class VehicleMonitorForegroundService : Service() {
                 )
             }
             updateOngoingNotification(
-                title = "AutoSpot Armed",
-                body = "Listening for configured vehicle Bluetooth audio & calls"
+                title = "AutoSpot Ready",
+                body = "Waiting for your vehicle to connect"
             )
             AutoSpotTileService.requestRefresh(this)
             return
@@ -507,8 +510,8 @@ class VehicleMonitorForegroundService : Service() {
             )
         }
         updateOngoingNotification(
-            title = "AutoSpot Armed",
-            body = "Listening for configured vehicle Bluetooth audio & calls"
+            title = "AutoSpot Ready",
+            body = "Waiting for your vehicle to connect"
         )
         AutoSpotTileService.requestRefresh(this)
     }

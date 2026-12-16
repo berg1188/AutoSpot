@@ -352,7 +352,7 @@ fun DashboardScreen(
                             compact = true
                         )
                         TelemetryMetricCell(
-                            label = "DATA DELTA",
+                            label = "DATA",
                             value = formatBytes(live.sessionMobileBytesDelta),
                             icon = Icons.Default.DataUsage,
                             modifier = Modifier.weight(1f),
@@ -390,15 +390,15 @@ fun DashboardScreen(
                             )
                             Column {
                                 Text(
-                                    text = "Auto-Monitor Vehicle Bluetooth",
+                                    text = "Auto-Start Hotspot",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = if (live.isMonitorRunning) {
-                                        "Active connectedDevice service • Re-arms on reboot"
+                                        "Active in background • Re-arms after restarts"
                                     } else {
-                                        "Turn on to detect HFP/A2DP car connections"
+                                        "Paused — turn on to resume hands-free hotspot"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant

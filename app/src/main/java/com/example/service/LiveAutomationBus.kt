@@ -9,8 +9,8 @@ import java.util.Date
 import java.util.Locale
 
 enum class AutomationPhase(val label: String) {
-    IDLE("Monitoring Armed"),
-    PAUSED("Monitor Paused"),
+    IDLE("Ready to Drive"),
+    PAUSED("Auto-Start Paused"),
     CONNECTED("Vehicle Detected"),
     TOGGLING_ON("Enabling Hotspot"),
     ACTIVE("Hotspot Active"),
