@@ -50,6 +50,27 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      - name: Cache Robolectric SDK jars
+        uses: actions/cache@v4
+        with:
+          path: app/build/robolectric-deps
+          key: ${{ runner.os }}-robolectric-sdk-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-sdk-
+
+      - name: Prefetch Robolectric SDK jars via Gradle
+        run: |
+          for attempt in 1 2 3; do
+            echo "Prefetching Robolectric SDK jars (attempt $attempt/3)..."
+            if ./gradlew :app:syncRobolectricSdkJars; then
+              ls -lh app/build/robolectric-deps
+              exit 0
+            fi
+            echo "Attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1
+
       - name: Run unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest
 

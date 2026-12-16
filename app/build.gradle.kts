@@ -8,6 +8,19 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val robolectricSdkJars by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
+val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
+
+val syncRobolectricSdkJars by tasks.registering(Sync::class) {
+  from(robolectricSdkJars)
+  into(robolectricDepsDir)
+}
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -63,7 +76,23 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { testTask ->
+        testTask.dependsOn(syncRobolectricSdkJars)
+        testTask.systemProperty("robolectric.offline", "true")
+        testTask.systemProperty(
+          "robolectric.dependency.dir",
+          robolectricDepsDir.get().asFile.absolutePath
+        )
+        testTask.systemProperty(
+          "robolectric.dependency.repo.url",
+          "https://maven-central.storage-download.googleapis.com/maven2"
+        )
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -132,6 +161,7 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
+  robolectricSdkJars(libs.robolectric.android.all)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   androidTestImplementation(libs.androidx.espresso.core)
