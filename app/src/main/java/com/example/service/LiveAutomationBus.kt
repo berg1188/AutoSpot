@@ -4,8 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.util.Calendar
 import java.util.Locale
 
 enum class AutomationPhase(val label: String) {
@@ -46,28 +45,47 @@ data class LiveAutomationState(
     val graceRemainingSeconds: Int? = null,
     val graceTotalSeconds: Int = 0,
     val lastOutcomeSummary: String? = null,
-    val traceLog: List<TraceEntry> = emptyList()
+    val traceLog: List<TraceEntry> = emptyList(),
+    val autoOffCancelledForSession: Boolean = false
 )
 
 object LiveAutomationBus {
+    private const val MAX_TRACE_ENTRIES = 25
+
     private val _state = MutableStateFlow(LiveAutomationState())
     val state: StateFlow<LiveAutomationState> = _state.asStateFlow()
-
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
     fun update(transform: (LiveAutomationState) -> LiveAutomationState) {
         _state.update(transform)
     }
 
     fun appendTrace(message: String, isError: Boolean = false) {
-        val stamp = synchronized(timeFormat) { timeFormat.format(Date()) }
+        val cleaned = message.trim()
+        if (cleaned.isEmpty()) return
+        val stamp = formatTimestamp(System.currentTimeMillis())
         _state.update { current ->
-            val updated = (listOf(TraceEntry(stamp, message, isError)) + current.traceLog).take(20)
+            val updated = (listOf(TraceEntry(stamp, cleaned, isError)) + current.traceLog)
+                .take(MAX_TRACE_ENTRIES)
             current.copy(traceLog = updated)
         }
     }
 
     fun clearTrace() {
         _state.update { it.copy(traceLog = emptyList()) }
+    }
+
+    internal fun resetForTesting(initial: LiveAutomationState = LiveAutomationState()) {
+        _state.value = initial
+    }
+
+    fun formatTimestamp(epochMs: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = epochMs }
+        return String.format(
+            Locale.getDefault(),
+            "%02d:%02d:%02d",
+            cal.get(Calendar.HOUR_OF_DAY),
+            cal.get(Calendar.MINUTE),
+            cal.get(Calendar.SECOND)
+        )
     }
 }

@@ -11,7 +11,7 @@ enum class VehicleCategory(val label: String) {
 
     companion object {
         fun fromName(name: String): VehicleCategory =
-            entries.firstOrNull { it.name == name } ?: EV
+            entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) } ?: EV
     }
 }
 
@@ -33,4 +33,14 @@ data class VehicleProfile(
 ) {
     val categoryEnum: VehicleCategory
         get() = VehicleCategory.fromName(vehicleCategory)
+
+    companion object {
+        const val MIN_GRACE_SECONDS = 0
+        const val MAX_GRACE_SECONDS = 120
+        const val MIN_BATTERY_FLOOR = 10
+        const val MAX_BATTERY_FLOOR = 50
+        const val MIN_HOUR = 0
+        const val MAX_HOUR = 23
+        const val MAX_DISPLAY_NAME_LENGTH = 60
+    }
 }

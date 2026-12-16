@@ -23,6 +23,7 @@
     <string name="action_open_accessibility">Accessibility Settings</string>
     <string name="action_open_battery_settings">Battery Settings</string>
     <string name="action_cancel_grace">Cancel Auto-Off</string>
+    <string name="action_keep_hotspot_on">Keep Hotspot ON</string>
     <string name="action_stop_monitor">Pause Monitor</string>
     <string name="action_toggle_hotspot_on">Turn Hotspot ON</string>
     <string name="action_toggle_hotspot_off">Turn Hotspot OFF</string>
@@ -31,10 +32,31 @@
     <string name="action_clear_history">Clear History</string>
     <string name="action_save">Save</string>
     <string name="action_delete">Remove</string>
+    <string name="action_cancel">Cancel</string>
     <string name="action_dismiss">Dismiss</string>
     <string name="action_grant_permission">Grant</string>
 
-    <!-- Hero & Branding -->
+    <!-- Feedback & Plurals -->
+    <string name="settings_unavailable_fallback">Could not open %1$s on this device. Open Android Settings manually.</string>
+
+    <plurals name="watching_configured_vehicles">
+        <item quantity="one">Watching %d configured vehicle</item>
+        <item quantity="other">Watching %d configured vehicles</item>
+    </plurals>
+    <plurals name="configured_vehicles_count">
+        <item quantity="one">%d Configured Vehicle</item>
+        <item quantity="other">%d Configured Vehicles</item>
+    </plurals>
+    <plurals name="drive_sessions_logged">
+        <item quantity="one">%d drive session logged locally</item>
+        <item quantity="other">%d drive sessions logged locally</item>
+    </plurals>
+    <plurals name="automated_drives_count">
+        <item quantity="one">%d automated drive</item>
+        <item quantity="other">%d automated drives</item>
+    </plurals>
+
+    <!-- Hero & Branding / Accessibility Content Descriptions -->
     <string name="cd_ev_hero_artwork">Illustration of an electric vehicle connected to a wireless mobile hotspot</string>
     <string name="cd_hotspot_status_icon">Current Wi-Fi hotspot automation status</string>
     <string name="cd_vehicle_icon">Configured vehicle profile</string>
@@ -42,4 +64,7 @@
     <string name="cd_diagnostic_status">System optimization check status</string>
     <string name="cd_delete_session">Delete drive session record</string>
     <string name="cd_edit_vehicle">Edit vehicle automation rules</string>
+    <string name="cd_live_beacon">Hotspot is actively running</string>
+    <string name="cd_readiness_gauge">Pixel readiness score %1$d percent</string>
+    <string name="cd_toggle_checklist">Expand or collapse guided setup checklist</string>
 </resources>

@@ -72,13 +72,13 @@ val SurfaceContainerDark = Color(0xFF1A2121)
 val SurfaceContainerHighDark = Color(0xFF252B2B)
 val SurfaceContainerHighestDark = Color(0xFF2F3636)
 
-// Semantic Status Colors
-val StatusSuccessLight = Color(0xFF0D7A52)
+// Semantic Status Colors (verified >= 4.5:1 contrast on both semantic containers and surfaces)
+val StatusSuccessLight = Color(0xFF0B6B47)
 val StatusSuccessContainerLight = Color(0xFFD3F7E5)
 val StatusSuccessDark = Color(0xFF5CE0AC)
 val StatusSuccessContainerDark = Color(0xFF004D33)
 
-val StatusWarningLight = Color(0xFF9A5B00)
+val StatusWarningLight = Color(0xFF7C4800)
 val StatusWarningContainerLight = Color(0xFFFFE5C2)
 val StatusWarningDark = Color(0xFFFFBD59)
 val StatusWarningContainerDark = Color(0xFF543200)

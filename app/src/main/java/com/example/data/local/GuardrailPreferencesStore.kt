@@ -1,23 +1,31 @@
 package com.example.data.local
 
 import android.content.Context
+import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 private val Context.autoSpotDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "autospot_guardrail_prefs"
+    name = "autospot_guardrail_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
 data class GuardrailSettings(
     val monitoringEnabled: Boolean = true,
-    val globalBatteryFloorPercent: Int = 20,
+    val globalBatteryFloorPercent: Int = DEFAULT_BATTERY_FLOOR,
     val overrideFloorWhenCharging: Boolean = true,
     val autoDisableOnDisconnect: Boolean = true,
     val pauseHotspotOnMidDriveLowBattery: Boolean = true,
@@ -25,9 +33,17 @@ data class GuardrailSettings(
     val qsTilePositionedConfirmed: Boolean = false,
     val setupBannerDismissed: Boolean = false,
     val useDynamicColor: Boolean = true
-)
+) {
+    companion object {
+        const val DEFAULT_BATTERY_FLOOR = 20
+        const val MIN_BATTERY_FLOOR = 10
+        const val MAX_BATTERY_FLOOR = 50
+    }
+}
 
-class GuardrailPreferencesStore(private val context: Context) {
+class GuardrailPreferencesStore(private val dataStore: DataStore<Preferences>) {
+
+    constructor(context: Context) : this(context.applicationContext.autoSpotDataStore)
 
     private object Keys {
         val MONITORING_ENABLED = booleanPreferencesKey("monitoring_enabled")
@@ -41,57 +57,95 @@ class GuardrailPreferencesStore(private val context: Context) {
         val USE_DYNAMIC_COLOR = booleanPreferencesKey("use_dynamic_color")
     }
 
-    val settingsFlow: Flow<GuardrailSettings> = context.autoSpotDataStore.data.map { prefs ->
-        GuardrailSettings(
-            monitoringEnabled = prefs[Keys.MONITORING_ENABLED] ?: true,
-            globalBatteryFloorPercent = prefs[Keys.GLOBAL_BATTERY_FLOOR] ?: 20,
-            overrideFloorWhenCharging = prefs[Keys.OVERRIDE_WHEN_CHARGING] ?: true,
-            autoDisableOnDisconnect = prefs[Keys.AUTO_DISABLE_ON_DISCONNECT] ?: true,
-            pauseHotspotOnMidDriveLowBattery = prefs[Keys.PAUSE_MID_DRIVE_LOW_BATTERY] ?: true,
-            carWifiSavedConfirmed = prefs[Keys.CAR_WIFI_CONFIRMED] ?: false,
-            qsTilePositionedConfirmed = prefs[Keys.QS_TILE_CONFIRMED] ?: false,
-            setupBannerDismissed = prefs[Keys.SETUP_BANNER_DISMISSED] ?: false,
-            useDynamicColor = prefs[Keys.USE_DYNAMIC_COLOR] ?: true
+    val settingsFlow: Flow<GuardrailSettings> = dataStore.data
+        .catch { exception ->
+            if (exception is IOException || exception is CorruptionException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs -> prefs.toGuardrailSettings() }
+
+    private fun Preferences.toGuardrailSettings(): GuardrailSettings {
+        val rawFloor = this[Keys.GLOBAL_BATTERY_FLOOR] ?: GuardrailSettings.DEFAULT_BATTERY_FLOOR
+        return GuardrailSettings(
+            monitoringEnabled = this[Keys.MONITORING_ENABLED] ?: true,
+            globalBatteryFloorPercent = rawFloor.coerceIn(
+                GuardrailSettings.MIN_BATTERY_FLOOR,
+                GuardrailSettings.MAX_BATTERY_FLOOR
+            ),
+            overrideFloorWhenCharging = this[Keys.OVERRIDE_WHEN_CHARGING] ?: true,
+            autoDisableOnDisconnect = this[Keys.AUTO_DISABLE_ON_DISCONNECT] ?: true,
+            pauseHotspotOnMidDriveLowBattery = this[Keys.PAUSE_MID_DRIVE_LOW_BATTERY] ?: true,
+            carWifiSavedConfirmed = this[Keys.CAR_WIFI_CONFIRMED] ?: false,
+            qsTilePositionedConfirmed = this[Keys.QS_TILE_CONFIRMED] ?: false,
+            setupBannerDismissed = this[Keys.SETUP_BANNER_DISMISSED] ?: false,
+            useDynamicColor = this[Keys.USE_DYNAMIC_COLOR] ?: true
         )
     }
 
-    suspend fun getSettingsOnce(): GuardrailSettings = settingsFlow.first()
-
-    suspend fun setMonitoringEnabled(enabled: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.MONITORING_ENABLED] = enabled }
-    }
-
-    suspend fun setGlobalBatteryFloor(percent: Int) {
-        context.autoSpotDataStore.edit {
-            it[Keys.GLOBAL_BATTERY_FLOOR] = percent.coerceIn(5, 60)
+    suspend fun getSettingsOnce(): GuardrailSettings {
+        return try {
+            settingsFlow.first()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            GuardrailSettings()
+        } catch (_: CorruptionException) {
+            GuardrailSettings()
         }
     }
 
+    private suspend fun safeEdit(block: (MutablePreferences) -> Unit) {
+        try {
+            dataStore.edit(block)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            // Gracefully survive transient storage I/O failures without crashing callers
+        } catch (_: CorruptionException) {
+            // Gracefully survive unrecovered corruption on custom DataStore instances
+        }
+    }
+
+    suspend fun setMonitoringEnabled(enabled: Boolean) {
+        safeEdit { it[Keys.MONITORING_ENABLED] = enabled }
+    }
+
+    suspend fun setGlobalBatteryFloor(percent: Int) {
+        val clamped = percent.coerceIn(
+            GuardrailSettings.MIN_BATTERY_FLOOR,
+            GuardrailSettings.MAX_BATTERY_FLOOR
+        )
+        safeEdit { it[Keys.GLOBAL_BATTERY_FLOOR] = clamped }
+    }
+
     suspend fun setOverrideWhenCharging(override: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.OVERRIDE_WHEN_CHARGING] = override }
+        safeEdit { it[Keys.OVERRIDE_WHEN_CHARGING] = override }
     }
 
     suspend fun setAutoDisableOnDisconnect(enabled: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.AUTO_DISABLE_ON_DISCONNECT] = enabled }
+        safeEdit { it[Keys.AUTO_DISABLE_ON_DISCONNECT] = enabled }
     }
 
     suspend fun setPauseMidDriveLowBattery(enabled: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.PAUSE_MID_DRIVE_LOW_BATTERY] = enabled }
+        safeEdit { it[Keys.PAUSE_MID_DRIVE_LOW_BATTERY] = enabled }
     }
 
     suspend fun setCarWifiSavedConfirmed(confirmed: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.CAR_WIFI_CONFIRMED] = confirmed }
+        safeEdit { it[Keys.CAR_WIFI_CONFIRMED] = confirmed }
     }
 
     suspend fun setQsTilePositionedConfirmed(confirmed: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.QS_TILE_CONFIRMED] = confirmed }
+        safeEdit { it[Keys.QS_TILE_CONFIRMED] = confirmed }
     }
 
     suspend fun setSetupBannerDismissed(dismissed: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.SETUP_BANNER_DISMISSED] = dismissed }
+        safeEdit { it[Keys.SETUP_BANNER_DISMISSED] = dismissed }
     }
 
     suspend fun setUseDynamicColor(enabled: Boolean) {
-        context.autoSpotDataStore.edit { it[Keys.USE_DYNAMIC_COLOR] = enabled }
+        safeEdit { it[Keys.USE_DYNAMIC_COLOR] = enabled }
     }
 }

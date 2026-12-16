@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -11,21 +12,26 @@ import com.example.data.model.DriveSession
 import com.example.data.model.VehicleCategory
 import com.example.data.model.VehicleProfile
 import com.example.data.repository.AutoSpotRepository
+import com.example.data.repository.HistorySummary
 import com.example.service.AutomationPhase
 import com.example.service.HotspotAccessibilityService
 import com.example.service.LiveAutomationBus
 import com.example.service.LiveAutomationState
 import com.example.service.ToggleResult
 import com.example.service.VehicleMonitorForegroundService
+import com.example.system.BatteryTelemetry
 import com.example.system.PairedBluetoothDeviceInfo
 import com.example.system.PixelDiagnosticsSnapshot
 import com.example.system.PixelSystemProbes
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -43,7 +49,8 @@ data class AutoSpotUiState(
     val live: LiveAutomationState = LiveAutomationState(),
     val diagnostics: PixelDiagnosticsSnapshot? = null,
     val pairedDevices: List<PairedBluetoothDeviceInfo> = emptyList(),
-    val isSelfTestRunning: Boolean = false
+    val isSelfTestRunning: Boolean = false,
+    val historySummary: HistorySummary = HistorySummary()
 ) {
     val enabledVehicleCount: Int
         get() = vehicles.count { it.isEnabled }
@@ -66,25 +73,70 @@ data class AutoSpotUiState(
         get() = setupCompletedSteps == setupTotalSteps
 }
 
+interface AutoSpotPlatformBridge {
+    fun captureDiagnostics(context: Context): PixelDiagnosticsSnapshot
+    fun readBatteryTelemetry(context: Context): BatteryTelemetry
+    fun getPairedBluetoothDevices(context: Context): List<PairedBluetoothDeviceInfo>
+    fun hasBluetoothConnectPermission(context: Context): Boolean
+    fun startMonitorService(context: Context)
+    fun stopMonitorService(context: Context)
+    fun cancelGraceCountdown(context: Context)
+    suspend fun requestHotspotToggle(desiredOn: Boolean, reason: String): ToggleResult
+}
+
+private object DefaultAutoSpotPlatformBridge : AutoSpotPlatformBridge {
+    override fun captureDiagnostics(context: Context): PixelDiagnosticsSnapshot =
+        PixelSystemProbes.captureDiagnostics(context)
+
+    override fun readBatteryTelemetry(context: Context): BatteryTelemetry =
+        PixelSystemProbes.readBatteryTelemetry(context)
+
+    override fun getPairedBluetoothDevices(context: Context): List<PairedBluetoothDeviceInfo> =
+        PixelSystemProbes.getPairedBluetoothDevices(context)
+
+    override fun hasBluetoothConnectPermission(context: Context): Boolean =
+        PixelSystemProbes.hasBluetoothConnectPermission(context)
+
+    override fun startMonitorService(context: Context) =
+        VehicleMonitorForegroundService.start(context)
+
+    override fun stopMonitorService(context: Context) =
+        VehicleMonitorForegroundService.stop(context)
+
+    override fun cancelGraceCountdown(context: Context) =
+        VehicleMonitorForegroundService.cancelGrace(context)
+
+    override suspend fun requestHotspotToggle(desiredOn: Boolean, reason: String): ToggleResult =
+        HotspotAccessibilityService.requestHotspotToggle(desiredOn = desiredOn, reason = reason)
+}
+
 class AutoSpotViewModel(
     application: Application,
-    private val repository: AutoSpotRepository
+    private val repository: AutoSpotRepository,
+    private val bridge: AutoSpotPlatformBridge
 ) : AndroidViewModel(application) {
+
+    constructor(application: Application, repository: AutoSpotRepository) : this(
+        application = application,
+        repository = repository,
+        bridge = DefaultAutoSpotPlatformBridge
+    )
 
     private val appContext get() = getApplication<Application>().applicationContext
 
-    private val diagnosticsFlow = MutableStateFlow(PixelSystemProbes.captureDiagnostics(appContext))
-    private val pairedDevicesFlow = MutableStateFlow(PixelSystemProbes.getPairedBluetoothDevices(appContext))
+    private val diagnosticsFlow = MutableStateFlow(captureDiagnosticsSafely())
+    private val pairedDevicesFlow = MutableStateFlow(readPairedDevicesSafely())
     private val selfTestRunningFlow = MutableStateFlow(false)
 
-    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val snackbarMessages = _snackbarMessages.asSharedFlow()
+    // Buffered Channel guarantees one-shot snackbar delivery across configuration changes without replay.
+    private val _snackbarChannel = Channel<String>(capacity = Channel.BUFFERED)
+    val snackbarMessages: Flow<String> = _snackbarChannel.receiveAsFlow()
 
     val uiState: StateFlow<AutoSpotUiState> = combine(
         combine(
-            repository.vehiclesFlow,
-            repository.sessionsFlow,
-            repository.settingsFlow
+            repository.vehiclesFlow.catch { emit(emptyList()) },
+            repository.sessionsFlow.catch { emit(emptyList()) },
+            repository.settingsFlow.catch { emit(GuardrailSettings()) }
         ) { vehicles, sessions, settings -> Triple(vehicles, sessions, settings) },
         combine(
             LiveAutomationBus.state,
@@ -100,7 +152,8 @@ class AutoSpotViewModel(
             live = live,
             diagnostics = diagnostics,
             pairedDevices = paired,
-            isSelfTestRunning = testing
+            isSelfTestRunning = testing,
+            historySummary = AutoSpotRepository.computeHistorySummary(sessions)
         )
     }.stateIn(
         scope = viewModelScope,
@@ -112,63 +165,145 @@ class AutoSpotViewModel(
     )
 
     init {
-        refreshSystemState()
+        syncBusFromInitialSnapshot()
+        ensureMonitoringArmedIfDesired()
     }
 
     fun refreshSystemState() {
-        val diag = PixelSystemProbes.captureDiagnostics(appContext)
-        val battery = PixelSystemProbes.readBatteryTelemetry(appContext)
-        diagnosticsFlow.value = diag
-        pairedDevicesFlow.value = PixelSystemProbes.getPairedBluetoothDevices(appContext)
+        refreshSystemStateInternal(preserveTileObservation = false)
+    }
+
+    private fun refreshSystemStateInternal(preserveTileObservation: Boolean) {
+        val diag = captureDiagnosticsSafely()
+        val battery = readBatterySafely()
+        if (diag != null) {
+            diagnosticsFlow.value = diag
+        }
+        pairedDevicesFlow.value = readPairedDevicesSafely()
 
         LiveAutomationBus.update { current ->
+            val ifaceActive = diag?.hotspotInterfaceActive ?: current.isHotspotActive
+            val tileIndicatesActive = current.hotspotObservedByTile == true &&
+                (preserveTileObservation ||
+                    current.phase == AutomationPhase.ACTIVE ||
+                    current.phase == AutomationPhase.TOGGLING_ON)
+            val clearStaleTile = !ifaceActive &&
+                !preserveTileObservation &&
+                current.activeSessionStartMs == null
             current.copy(
-                isAccessibilityBound = diag.accessibilityServiceBound,
-                isHotspotActive = diag.hotspotInterfaceActive || current.hotspotObservedByTile == true,
-                batteryPercent = battery.percent,
-                isCharging = battery.isCharging,
-                chargingSource = battery.sourceLabel
+                isAccessibilityBound = diag?.accessibilityServiceBound ?: current.isAccessibilityBound,
+                isHotspotActive = ifaceActive || tileIndicatesActive,
+                hotspotObservedByTile = if (clearStaleTile) null else current.hotspotObservedByTile,
+                batteryPercent = battery?.percent ?: current.batteryPercent,
+                isCharging = battery?.isCharging ?: current.isCharging,
+                chargingSource = battery?.sourceLabel ?: current.chargingSource
             )
         }
         ensureMonitoringArmedIfDesired()
     }
 
-    private fun ensureMonitoringArmedIfDesired() {
+    private fun syncBusFromInitialSnapshot() {
+        val diag = diagnosticsFlow.value
+        val battery = readBatterySafely()
+        LiveAutomationBus.update { current ->
+            val ifaceActive = diag?.hotspotInterfaceActive ?: current.isHotspotActive
+            val tileIndicatesActive = current.hotspotObservedByTile == true &&
+                (current.phase == AutomationPhase.ACTIVE || current.phase == AutomationPhase.TOGGLING_ON)
+            current.copy(
+                isAccessibilityBound = diag?.accessibilityServiceBound ?: current.isAccessibilityBound,
+                isHotspotActive = ifaceActive || tileIndicatesActive,
+                batteryPercent = battery?.percent ?: current.batteryPercent,
+                isCharging = battery?.isCharging ?: current.isCharging,
+                chargingSource = battery?.sourceLabel ?: current.chargingSource
+            )
+        }
+    }
+
+    private fun captureDiagnosticsSafely(): PixelDiagnosticsSnapshot? =
+        runCatching { bridge.captureDiagnostics(appContext) }.getOrNull()
+
+    private fun readBatterySafely(): BatteryTelemetry? =
+        runCatching { bridge.readBatteryTelemetry(appContext) }.getOrNull()
+
+    private fun readPairedDevicesSafely(): List<PairedBluetoothDeviceInfo> =
+        runCatching { bridge.getPairedBluetoothDevices(appContext) }.getOrDefault(emptyList())
+
+    private fun emitMessage(message: String) {
+        val trimmed = message.trim()
+        if (trimmed.isNotEmpty()) {
+            _snackbarChannel.trySend(trimmed)
+        }
+    }
+
+    fun showMessage(message: String) {
+        emitMessage(message)
+    }
+
+    private fun launchSafe(
+        errorMessage: String? = null,
+        block: suspend () -> Unit
+    ) {
         viewModelScope.launch {
-            if (LiveAutomationBus.state.value.isMonitorRunning) return@launch
-            if (!PixelSystemProbes.hasBluetoothConnectPermission(appContext)) return@launch
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                errorMessage?.let { emitMessage(it) }
+            }
+        }
+    }
+
+    private fun ensureMonitoringArmedIfDesired() {
+        launchSafe {
+            if (LiveAutomationBus.state.value.isMonitorRunning) return@launchSafe
+            if (!bridge.hasBluetoothConnectPermission(appContext)) return@launchSafe
             val settings = repository.preferences.getSettingsOnce()
-            if (!settings.monitoringEnabled) return@launch
+            if (!settings.monitoringEnabled) return@launchSafe
             val hasEnabledVehicle = repository.getAllVehiclesOnce().any { it.isEnabled }
             if (hasEnabledVehicle) {
-                VehicleMonitorForegroundService.start(appContext)
+                runCatching { bridge.startMonitorService(appContext) }
             }
         }
     }
 
     fun setMonitoringEnabled(enabled: Boolean) {
-        viewModelScope.launch {
+        launchSafe(errorMessage = "Unable to update auto-start state") {
             if (enabled) {
-                val diag = PixelSystemProbes.captureDiagnostics(appContext)
-                diagnosticsFlow.value = diag
-                if (!diag.bluetoothPermissionGranted) {
-                    _snackbarMessages.tryEmit("Grant Nearby Bluetooth permission first to monitor vehicles")
-                    return@launch
+                val diag = captureDiagnosticsSafely()
+                if (diag != null) {
+                    diagnosticsFlow.value = diag
+                }
+                val hasBtPermission = diag?.bluetoothPermissionGranted
+                    ?: runCatching { bridge.hasBluetoothConnectPermission(appContext) }.getOrDefault(false)
+                if (!hasBtPermission) {
+                    emitMessage("Grant Nearby Bluetooth permission first to monitor vehicles")
+                    return@launchSafe
                 }
                 repository.preferences.setMonitoringEnabled(true)
-                VehicleMonitorForegroundService.start(appContext)
-                _snackbarMessages.tryEmit("Auto-start enabled")
+                val started = runCatching { bridge.startMonitorService(appContext) }
+                val failure = started.exceptionOrNull()
+                when {
+                    failure == null -> emitMessage("Auto-start enabled")
+                    failure is SecurityException -> {
+                        repository.preferences.setMonitoringEnabled(false)
+                        emitMessage("Bluetooth permission required to start background monitor")
+                    }
+                    else -> emitMessage("Auto-start armed — background monitor will start when vehicle connects")
+                }
             } else {
                 repository.preferences.setMonitoringEnabled(false)
-                VehicleMonitorForegroundService.stop(appContext)
-                _snackbarMessages.tryEmit("Auto-start paused")
+                runCatching { bridge.stopMonitorService(appContext) }
+                emitMessage("Auto-start paused")
             }
         }
     }
 
     fun cancelActiveGraceCountdown() {
-        VehicleMonitorForegroundService.cancelGrace(appContext)
-        _snackbarMessages.tryEmit("Auto-off countdown cancelled")
+        launchSafe(errorMessage = "Could not cancel auto-off countdown") {
+            bridge.cancelGraceCountdown(appContext)
+            emitMessage("Auto-off countdown cancelled")
+        }
     }
 
     fun runHotspotToggleTest(desiredOn: Boolean) {
@@ -176,27 +311,37 @@ class AutoSpotViewModel(
         viewModelScope.launch {
             selfTestRunningFlow.value = true
             try {
-                val result = HotspotAccessibilityService.requestHotspotToggle(
+                val result = bridge.requestHotspotToggle(
                     desiredOn = desiredOn,
                     reason = "Manual Live Self-Test"
                 )
-                refreshSystemState()
+                refreshSystemStateInternal(
+                    preserveTileObservation = when (result) {
+                        is ToggleResult.Toggled -> result.nowOn
+                        is ToggleResult.AlreadyInDesiredState -> result.isOn
+                        else -> false
+                    }
+                )
                 when (result) {
                     is ToggleResult.Toggled -> {
                         val label = if (result.nowOn) "ON" else "OFF"
-                        _snackbarMessages.tryEmit("Success: Hotspot switched $label via Quick Settings")
+                        emitMessage("Success: Hotspot switched $label via Quick Settings")
                     }
                     is ToggleResult.AlreadyInDesiredState -> {
                         val label = if (result.isOn) "ON" else "OFF"
-                        _snackbarMessages.tryEmit("Verified: Hotspot is already $label (no tap needed)")
+                        emitMessage("Verified: Hotspot is already $label (no tap needed)")
                     }
                     is ToggleResult.WaitingForUnlock -> {
-                        _snackbarMessages.tryEmit(result.reason)
+                        emitMessage(result.reason)
                     }
                     is ToggleResult.FallbackRequired -> {
-                        _snackbarMessages.tryEmit(result.reason)
+                        emitMessage(result.reason)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                emitMessage("Hotspot toggle check failed: ${e.message ?: "unexpected error"}")
             } finally {
                 selfTestRunningFlow.value = false
             }
@@ -204,120 +349,178 @@ class AutoSpotViewModel(
     }
 
     fun addVehicleFromPairedDevice(device: PairedBluetoothDeviceInfo) {
-        viewModelScope.launch {
-            repository.upsertVehicle(
-                VehicleProfile(
-                    macAddress = device.macAddress,
-                    displayName = device.name,
-                    vehicleCategory = device.suggestedCategory.name,
-                    isEnabled = true,
-                    gracePeriodSeconds = 10
+        val normalizedMac = AutoSpotRepository.normalizeMac(device.macAddress)
+        if (normalizedMac.isBlank()) {
+            emitMessage("Unable to add Bluetooth device without a MAC address")
+            return
+        }
+        val safeName = AutoSpotRepository.sanitizeDisplayName(device.name, fallback = "Bluetooth Vehicle")
+        launchSafe(errorMessage = "Could not save vehicle profile") {
+            val existing = repository.getVehicleByMac(normalizedMac)
+            if (existing != null) {
+                if (!existing.isEnabled) {
+                    repository.updateVehicle(existing.copy(isEnabled = true))
+                }
+                emitMessage("${existing.displayName} is already configured")
+            } else {
+                repository.upsertVehicle(
+                    VehicleProfile(
+                        macAddress = normalizedMac,
+                        displayName = safeName,
+                        vehicleCategory = device.suggestedCategory.name,
+                        isEnabled = true,
+                        gracePeriodSeconds = 10
+                    )
                 )
-            )
-            _snackbarMessages.tryEmit("Added ${device.name} to AutoSpot")
+                emitMessage("Added $safeName to AutoSpot")
+            }
             ensureMonitoringArmedIfDesired()
         }
     }
 
     fun addCustomVehicle(name: String, macAddress: String, category: VehicleCategory) {
         val trimmedName = name.trim()
-        val trimmedMac = macAddress.trim().uppercase()
-        if (trimmedName.isBlank() || trimmedMac.isBlank()) return
-        viewModelScope.launch {
-            repository.upsertVehicle(
-                VehicleProfile(
-                    macAddress = trimmedMac,
-                    displayName = trimmedName,
-                    vehicleCategory = category.name,
-                    isEnabled = true,
-                    gracePeriodSeconds = 10
+        val normalizedMac = AutoSpotRepository.normalizeMac(macAddress)
+        if (trimmedName.isBlank()) {
+            emitMessage("Enter a vehicle name")
+            return
+        }
+        if (normalizedMac.isBlank() || !AutoSpotRepository.isValidMacAddress(normalizedMac)) {
+            emitMessage("Enter a valid Bluetooth MAC (e.g., AA:BB:CC:DD:EE:FF)")
+            return
+        }
+        val safeName = AutoSpotRepository.sanitizeDisplayName(trimmedName, fallback = "Vehicle")
+        launchSafe(errorMessage = "Could not save vehicle profile") {
+            val existing = repository.getVehicleByMac(normalizedMac)
+            if (existing != null) {
+                repository.updateVehicle(
+                    existing.copy(
+                        displayName = safeName,
+                        vehicleCategory = category.name,
+                        isEnabled = true
+                    )
                 )
-            )
-            _snackbarMessages.tryEmit("Saved vehicle profile: $trimmedName")
+                emitMessage("Updated existing vehicle: $safeName")
+            } else {
+                repository.upsertVehicle(
+                    VehicleProfile(
+                        macAddress = normalizedMac,
+                        displayName = safeName,
+                        vehicleCategory = category.name,
+                        isEnabled = true,
+                        gracePeriodSeconds = 10
+                    )
+                )
+                emitMessage("Saved vehicle profile: $safeName")
+            }
             ensureMonitoringArmedIfDesired()
         }
     }
 
     fun updateVehicle(profile: VehicleProfile) {
-        viewModelScope.launch {
-            repository.updateVehicle(profile)
-            _snackbarMessages.tryEmit("Updated rules for ${profile.displayName}")
+        if (profile.displayName.trim().isBlank()) {
+            emitMessage("Vehicle name cannot be empty")
+            return
+        }
+        val normalized = AutoSpotRepository.normalizeVehicleProfile(profile)
+        if (normalized.macAddress.isBlank()) {
+            emitMessage("Invalid vehicle MAC address")
+            return
+        }
+        launchSafe(errorMessage = "Could not update vehicle rules") {
+            repository.updateVehicle(normalized)
+            emitMessage("Updated rules for ${normalized.displayName}")
+            if (normalized.isEnabled) {
+                ensureMonitoringArmedIfDesired()
+            }
         }
     }
 
     fun toggleVehicleEnabled(profile: VehicleProfile, enabled: Boolean) {
-        viewModelScope.launch {
-            repository.updateVehicle(profile.copy(isEnabled = enabled))
+        launchSafe(errorMessage = "Could not update vehicle status") {
+            val normalized = AutoSpotRepository.normalizeVehicleProfile(profile.copy(isEnabled = enabled))
+            repository.updateVehicle(normalized)
             if (enabled) ensureMonitoringArmedIfDesired()
         }
     }
 
     fun removeVehicle(macAddress: String, displayName: String) {
-        viewModelScope.launch {
-            repository.deleteVehicle(macAddress)
-            _snackbarMessages.tryEmit("Removed $displayName")
+        val normalizedMac = AutoSpotRepository.normalizeMac(macAddress)
+        val safeName = displayName.trim().ifBlank { "vehicle" }
+        if (normalizedMac.isBlank()) return
+        launchSafe(errorMessage = "Could not remove $safeName") {
+            repository.deleteVehicle(normalizedMac)
+            LiveAutomationBus.update { current ->
+                if (current.phase == AutomationPhase.GUARDRAIL_BLOCKED &&
+                    current.connectedVehicleMac?.equals(normalizedMac, ignoreCase = true) == true
+                ) {
+                    current.copy(
+                        phase = if (current.isMonitorRunning) AutomationPhase.IDLE else AutomationPhase.PAUSED,
+                        connectedVehicleMac = null,
+                        connectedVehicleName = null,
+                        guardrailStatusNote = null
+                    )
+                } else {
+                    current
+                }
+            }
+            emitMessage("Removed $safeName")
         }
     }
 
     fun updateGlobalBatteryFloor(percent: Int) {
-        viewModelScope.launch {
-            repository.preferences.setGlobalBatteryFloor(percent)
+        val clamped = percent.coerceIn(
+            GuardrailSettings.MIN_BATTERY_FLOOR,
+            GuardrailSettings.MAX_BATTERY_FLOOR
+        )
+        launchSafe(errorMessage = "Could not update battery floor") {
+            repository.preferences.setGlobalBatteryFloor(clamped)
         }
     }
 
     fun updateOverrideWhenCharging(override: Boolean) {
-        viewModelScope.launch {
-            repository.preferences.setOverrideWhenCharging(override)
-        }
+        launchSafe { repository.preferences.setOverrideWhenCharging(override) }
     }
 
     fun updateAutoDisableOnDisconnect(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.preferences.setAutoDisableOnDisconnect(enabled)
-        }
+        launchSafe { repository.preferences.setAutoDisableOnDisconnect(enabled) }
     }
 
     fun updatePauseMidDriveLowBattery(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.preferences.setPauseMidDriveLowBattery(enabled)
-        }
+        launchSafe { repository.preferences.setPauseMidDriveLowBattery(enabled) }
     }
 
     fun setCarWifiSavedConfirmed(confirmed: Boolean) {
-        viewModelScope.launch {
-            repository.preferences.setCarWifiSavedConfirmed(confirmed)
-        }
+        launchSafe { repository.preferences.setCarWifiSavedConfirmed(confirmed) }
     }
 
     fun setQsTilePositionedConfirmed(confirmed: Boolean) {
-        viewModelScope.launch {
-            repository.preferences.setQsTilePositionedConfirmed(confirmed)
-        }
+        launchSafe { repository.preferences.setQsTilePositionedConfirmed(confirmed) }
     }
 
     fun dismissSetupBanner() {
-        viewModelScope.launch {
-            repository.preferences.setSetupBannerDismissed(true)
-        }
+        launchSafe { repository.preferences.setSetupBannerDismissed(true) }
+    }
+
+    fun setSetupBannerDismissed(dismissed: Boolean) {
+        launchSafe { repository.preferences.setSetupBannerDismissed(dismissed) }
     }
 
     fun updateUseDynamicColor(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.preferences.setUseDynamicColor(enabled)
-        }
+        launchSafe { repository.preferences.setUseDynamicColor(enabled) }
     }
 
     fun deleteSession(sessionId: Long) {
-        viewModelScope.launch {
+        launchSafe(errorMessage = "Could not delete drive session") {
             repository.deleteSession(sessionId)
-            _snackbarMessages.tryEmit("Drive session deleted")
+            emitMessage("Drive session deleted")
         }
     }
 
     fun clearAllSessions() {
-        viewModelScope.launch {
+        launchSafe(errorMessage = "Could not clear drive history") {
             repository.clearAllSessions()
-            _snackbarMessages.tryEmit("Cleared all drive history")
+            emitMessage("Cleared all drive history")
         }
     }
 
@@ -330,7 +533,10 @@ class AutoSpotViewModel(
     class Factory(private val application: AutoSpotApplication) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return AutoSpotViewModel(application, application.repository) as T
+            if (modelClass.isAssignableFrom(AutoSpotViewModel::class.java)) {
+                return AutoSpotViewModel(application, application.repository) as T
+            }
+            throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }
     }
 }

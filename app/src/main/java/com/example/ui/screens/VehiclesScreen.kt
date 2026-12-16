@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -11,12 +15,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,9 +39,13 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.NightsStay
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -44,6 +56,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -55,16 +68,27 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.VehicleCategory
@@ -74,8 +98,11 @@ import com.example.system.PixelSystemProbes
 import com.example.ui.AutoSpotUiState
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatHourLabel
+import com.example.ui.components.safeLaunchSettings
 import com.example.ui.theme.LocalAutoSpotColors
 import kotlin.math.roundToInt
+
+private val macAddressPattern = Regex("^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -90,26 +117,44 @@ fun VehiclesScreen(
     onRemoveVehicle: (String, String) -> Unit,
     onSetCarWifiConfirmed: (Boolean) -> Unit,
     onSetQsTileConfirmed: (Boolean) -> Unit,
+    onShowMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val semantic = LocalAutoSpotColors.current
     var showAddSheet by remember { mutableStateOf(false) }
     var editingVehicle by remember { mutableStateOf<VehicleProfile?>(null) }
-    var setupExpanded by remember { mutableStateOf(!state.isFullyReady) }
+    var vehiclePendingDelete by remember { mutableStateOf<VehicleProfile?>(null) }
+    var setupExpanded by rememberSaveable { mutableStateOf(!state.isFullyReady) }
+
+    LaunchedEffect(state.isFullyReady) {
+        if (state.isFullyReady) {
+            setupExpanded = false
+        }
+    }
+
+    val btSettingsLabel = stringResource(R.string.action_open_bluetooth_settings)
+    val hotspotSettingsLabel = stringResource(R.string.action_open_hotspot_settings)
+    val appInfoLabel = stringResource(R.string.action_open_app_info)
+    val accessibilityLabel = stringResource(R.string.action_open_accessibility)
+    val batterySettingsLabel = stringResource(R.string.action_open_battery_settings)
 
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        item {
+        item(key = "vehicles_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
                     Text(
                         text = "Vehicles & Setup",
                         style = MaterialTheme.typography.headlineLarge,
@@ -135,51 +180,101 @@ fun VehiclesScreen(
             }
         }
 
-        // Interactive 5-Step Guided Setup Card (Hotspot ON! #setup + Pixel Sideload)
-        item {
+        // Interactive 5-Step Guided Setup Card
+        item(key = "vehicles_setup_card") {
             val diag = state.diagnostics
+            val setupFraction by animateFloatAsState(
+                targetValue = (state.setupCompletedSteps.toFloat() / state.setupTotalSteps.toFloat())
+                    .coerceIn(0f, 1f),
+                animationSpec = tween(durationMillis = 400),
+                label = "vehicles_setup_progress"
+            )
+            val cardBorder by animateColorAsState(
+                targetValue = if (state.isFullyReady) semantic.success.copy(alpha = 0.4f) else Color.Transparent,
+                animationSpec = tween(durationMillis = 350),
+                label = "setup_card_border"
+            )
+            val collapseDesc = stringResource(R.string.cd_toggle_checklist)
+
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainer
                 ),
+                border = if (cardBorder != Color.Transparent) BorderStroke(1.dp, cardBorder) else null,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(18.dp)) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { setupExpanded = !setupExpanded }
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = collapseDesc
+                            ) { setupExpanded = !setupExpanded }
                             .testTag("toggle_setup_checklist"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Pixel Guided Setup (${state.setupCompletedSteps}/${state.setupTotalSteps})",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Pixel Guided Setup (${state.setupCompletedSteps}/${state.setupTotalSteps})",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (state.isFullyReady) {
+                                    StatusPill(
+                                        label = "All Set",
+                                        contentColor = semantic.success,
+                                        containerColor = semantic.successContainer,
+                                        icon = Icons.Default.Verified,
+                                        modifier = Modifier.testTag("setup_all_done_badge")
+                                    )
+                                }
+                            }
                             Text(
                                 text = if (state.isFullyReady) {
-                                    "All Pixel & vehicle setup checks complete"
+                                    "All 5 Pixel & vehicle checks verified — ready for hands-free drives"
                                 } else {
                                     "Follow these 5 steps for 100% hands-free automation"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (state.isFullyReady) semantic.success else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Icon(
                             imageVector = if (setupExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = "Expand setup checklist",
+                            contentDescription = collapseDesc,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
+                    LinearProgressIndicator(
+                        progress = { setupFraction },
+                        color = if (state.isFullyReady) semantic.success else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(100.dp))
+                    )
+
                     AnimatedVisibility(visible = setupExpanded) {
                         Column(
-                            modifier = Modifier.padding(top = 14.dp),
+                            modifier = Modifier.padding(top = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -210,7 +305,10 @@ fun VehiclesScreen(
                                 description = "Pair your EV or car for Calls/Media in Pixel Bluetooth settings (not BLE Phone Key), then add it below.",
                                 completed = state.vehicles.isNotEmpty()
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     FilledTonalButton(
                                         onClick = {
                                             onRefreshDevices()
@@ -221,7 +319,14 @@ fun VehiclesScreen(
                                         Text("Pick Paired Car")
                                     }
                                     OutlinedButton(
-                                        onClick = { PixelSystemProbes.openBluetoothSettings(context) }
+                                        onClick = {
+                                            safeLaunchSettings(
+                                                context = context,
+                                                targetLabel = btSettingsLabel,
+                                                onError = onShowMessage,
+                                                launch = PixelSystemProbes::openBluetoothSettings
+                                            )
+                                        }
                                     ) {
                                         Text("BT Settings")
                                     }
@@ -240,15 +345,21 @@ fun VehiclesScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable {
-                                                onSetCarWifiConfirmed(!state.settings.carWifiSavedConfirmed)
-                                            }
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .toggleable(
+                                                value = state.settings.carWifiSavedConfirmed,
+                                                role = Role.Checkbox,
+                                                onValueChange = onSetCarWifiConfirmed
+                                            )
+                                            .padding(end = 8.dp)
+                                            .testTag("confirm_car_wifi_checkbox")
                                     ) {
                                         Checkbox(
                                             checked = state.settings.carWifiSavedConfirmed,
-                                            onCheckedChange = onSetCarWifiConfirmed,
-                                            modifier = Modifier.testTag("confirm_car_wifi_checkbox")
+                                            onCheckedChange = null
                                         )
+                                        Spacer(Modifier.width(8.dp))
                                         Text(
                                             text = "Car Wi-Fi saved (Remain connected in Drive enabled)",
                                             style = MaterialTheme.typography.bodySmall,
@@ -259,15 +370,21 @@ fun VehiclesScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable {
-                                                onSetQsTileConfirmed(!state.settings.qsTilePositionedConfirmed)
-                                            }
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .toggleable(
+                                                value = state.settings.qsTilePositionedConfirmed,
+                                                role = Role.Checkbox,
+                                                onValueChange = onSetQsTileConfirmed
+                                            )
+                                            .padding(end = 8.dp)
+                                            .testTag("confirm_qs_tile_checkbox")
                                     ) {
                                         Checkbox(
                                             checked = state.settings.qsTilePositionedConfirmed,
-                                            onCheckedChange = onSetQsTileConfirmed,
-                                            modifier = Modifier.testTag("confirm_qs_tile_checkbox")
+                                            onCheckedChange = null
                                         )
+                                        Spacer(Modifier.width(8.dp))
                                         Text(
                                             text = "Hotspot tile placed on Quick Settings Page 1",
                                             style = MaterialTheme.typography.bodySmall,
@@ -275,9 +392,16 @@ fun VehiclesScreen(
                                         )
                                     }
                                     OutlinedButton(
-                                        onClick = { PixelSystemProbes.openHotspotSettings(context) }
+                                        onClick = {
+                                            safeLaunchSettings(
+                                                context = context,
+                                                targetLabel = hotspotSettingsLabel,
+                                                onError = onShowMessage,
+                                                launch = PixelSystemProbes::openHotspotSettings
+                                            )
+                                        }
                                     ) {
-                                        Text(stringResource(R.string.action_open_hotspot_settings))
+                                        Text(hotspotSettingsLabel)
                                     }
                                 }
                             }
@@ -290,15 +414,32 @@ fun VehiclesScreen(
                                 description = "For sideloaded APKs on Pixel: 1) Open App Info → tap ⋮ (top right) → Allow restricted settings. 2) Open Accessibility → turn ON \"AutoSpot Hotspot Engine\".",
                                 completed = accDone
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     OutlinedButton(
-                                        onClick = { PixelSystemProbes.openAppInfoSettings(context) },
+                                        onClick = {
+                                            safeLaunchSettings(
+                                                context = context,
+                                                targetLabel = appInfoLabel,
+                                                onError = onShowMessage,
+                                                launch = PixelSystemProbes::openAppInfoSettings
+                                            )
+                                        },
                                         modifier = Modifier.testTag("setup_open_app_info_button")
                                     ) {
                                         Text("1. App Info")
                                     }
                                     Button(
-                                        onClick = { PixelSystemProbes.openAccessibilitySettings(context) },
+                                        onClick = {
+                                            safeLaunchSettings(
+                                                context = context,
+                                                targetLabel = accessibilityLabel,
+                                                onError = onShowMessage,
+                                                launch = PixelSystemProbes::openAccessibilitySettings
+                                            )
+                                        },
                                         modifier = Modifier.testTag("setup_open_accessibility_button")
                                     ) {
                                         Text("2. Accessibility")
@@ -316,10 +457,17 @@ fun VehiclesScreen(
                             ) {
                                 if (!battDone) {
                                     FilledTonalButton(
-                                        onClick = { PixelSystemProbes.openBatteryOptimizationSettings(context) },
+                                        onClick = {
+                                            safeLaunchSettings(
+                                                context = context,
+                                                targetLabel = batterySettingsLabel,
+                                                onError = onShowMessage,
+                                                launch = PixelSystemProbes::openBatteryOptimizationSettings
+                                            )
+                                        },
                                         modifier = Modifier.testTag("setup_battery_unrestricted_button")
                                     ) {
-                                        Text(stringResource(R.string.action_open_battery_settings))
+                                        Text(batterySettingsLabel)
                                     }
                                 }
                             }
@@ -330,22 +478,37 @@ fun VehiclesScreen(
         }
 
         // Configured Vehicles Section Header
-        item {
-            Text(
-                text = "Configured Vehicles",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onBackground
-            )
+        item(key = "vehicles_list_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Configured Vehicles",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                if (state.vehicles.isNotEmpty()) {
+                    StatusPill(
+                        label = "${state.enabledVehicleCount}/${state.vehicles.size} Active",
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                }
+            }
         }
 
         if (state.vehicles.isEmpty()) {
-            item {
+            item(key = "vehicles_empty_state") {
                 Card(
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("vehicles_empty_state_card")
                 ) {
                     Column(
                         modifier = Modifier
@@ -368,7 +531,8 @@ fun VehiclesScreen(
                         Text(
                             text = "Select your car's Bluetooth Calls/Media pairing to enable custom grace timers and smart guardrails.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                         Button(
                             onClick = {
@@ -386,7 +550,7 @@ fun VehiclesScreen(
             }
         } else {
             items(state.vehicles, key = { it.macAddress }) { vehicle ->
-                val isConnected = state.live.connectedVehicleMac == vehicle.macAddress
+                val isConnected = state.live.connectedVehicleMac?.equals(vehicle.macAddress, ignoreCase = true) == true
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(
@@ -396,6 +560,7 @@ fun VehiclesScreen(
                             MaterialTheme.colorScheme.surfaceContainerLow
                         }
                     ),
+                    border = if (isConnected) BorderStroke(1.dp, semantic.success.copy(alpha = 0.4f)) else null,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { editingVehicle = vehicle }
@@ -413,7 +578,9 @@ fun VehiclesScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
                             ) {
                                 Surface(
                                     color = if (isConnected) semantic.successContainer else MaterialTheme.colorScheme.secondaryContainer,
@@ -426,23 +593,31 @@ fun VehiclesScreen(
                                         modifier = Modifier.padding(10.dp)
                                     )
                                 }
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = vehicle.displayName,
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = "${vehicle.categoryEnum.label} • ${vehicle.macAddress}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                             Switch(
                                 checked = vehicle.isEnabled,
                                 onCheckedChange = { onToggleVehicleEnabled(vehicle, it) },
-                                modifier = Modifier.testTag("vehicle_switch_${vehicle.macAddress}")
+                                modifier = Modifier
+                                    .testTag("vehicle_switch_${vehicle.macAddress}")
+                                    .semantics {
+                                        contentDescription = "Enable automation for ${vehicle.displayName}"
+                                    }
                             )
                         }
 
@@ -458,8 +633,16 @@ fun VehiclesScreen(
                                     icon = Icons.Default.Bluetooth
                                 )
                             }
+                            if (!vehicle.isEnabled) {
+                                StatusPill(
+                                    label = "Paused",
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    icon = Icons.Default.PauseCircleOutline
+                                )
+                            }
                             StatusPill(
-                                label = "Grace ${vehicle.gracePeriodSeconds}s",
+                                label = if (vehicle.gracePeriodSeconds == 0) "Instant Off" else "Grace ${vehicle.gracePeriodSeconds}s",
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 icon = Icons.Default.Timer
@@ -474,12 +657,12 @@ fun VehiclesScreen(
                             }
                             vehicle.customBatteryFloorPercent?.let { floor ->
                                 StatusPill(
-                                    label = "Floor $floor%",
+                                    label = "Floor ${floor.coerceIn(10, 50)}%",
                                     contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                                     containerColor = MaterialTheme.colorScheme.tertiaryContainer
                                 )
                             }
-                            if (vehicle.quietHoursEnabled) {
+                            if (vehicle.quietHoursEnabled && vehicle.quietStartHour != vehicle.quietEndHour) {
                                 StatusPill(
                                     label = "${formatHourLabel(vehicle.quietStartHour)}–${formatHourLabel(vehicle.quietEndHour)}",
                                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -495,7 +678,11 @@ fun VehiclesScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${vehicle.totalSessions} automated drive(s)",
+                                text = pluralStringResource(
+                                    R.plurals.automated_drives_count,
+                                    vehicle.totalSessions,
+                                    vehicle.totalSessions
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -522,6 +709,14 @@ fun VehiclesScreen(
         var manualMac by remember { mutableStateOf("") }
         var manualCategory by remember { mutableStateOf(VehicleCategory.EV) }
 
+        val trimmedName = manualName.trim()
+        val trimmedMac = manualMac.trim()
+        val normalizedMac = trimmedMac.uppercase().replace('-', ':')
+        val isMacValid = macAddressPattern.matches(trimmedMac)
+        val macInputHasError = trimmedMac.isNotEmpty() && !isMacValid
+        val configuredMacs = state.vehicles.map { it.macAddress.trim().uppercase() }.toSet()
+        val macAlreadyExists = isMacValid && normalizedMac in configuredMacs
+
         ModalBottomSheet(
             onDismissRequest = { showAddSheet = false },
             sheetState = sheetState
@@ -529,6 +724,8 @@ fun VehiclesScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .imePadding()
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -543,8 +740,9 @@ fun VehiclesScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                val configuredMacs = state.vehicles.map { it.macAddress }.toSet()
-                val availablePaired = state.pairedDevices.filter { it.macAddress !in configuredMacs }
+                val availablePaired = state.pairedDevices.filter {
+                    it.macAddress.trim().uppercase() !in configuredMacs
+                }
 
                 if (state.diagnostics?.bluetoothPermissionGranted != true) {
                     Surface(
@@ -586,9 +784,16 @@ fun VehiclesScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             OutlinedButton(
-                                onClick = { PixelSystemProbes.openBluetoothSettings(context) }
+                                onClick = {
+                                    safeLaunchSettings(
+                                        context = context,
+                                        targetLabel = btSettingsLabel,
+                                        onError = onShowMessage,
+                                        launch = PixelSystemProbes::openBluetoothSettings
+                                    )
+                                }
                             ) {
-                                Text(stringResource(R.string.action_open_bluetooth_settings))
+                                Text(btSettingsLabel)
                             }
                         }
                     }
@@ -599,6 +804,8 @@ fun VehiclesScreen(
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(16.dp))
                                 .clickable {
                                     onAddPairedDevice(device)
                                     showAddSheet = false
@@ -612,15 +819,23 @@ fun VehiclesScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp)
+                                ) {
                                     Text(
                                         text = device.name,
-                                        style = MaterialTheme.typography.titleMedium
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = device.macAddress,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 if (device.isLikelyVehicleAudio) {
@@ -650,18 +865,30 @@ fun VehiclesScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = manualName,
-                            onValueChange = { manualName = it },
+                            onValueChange = { manualName = it.take(48) },
                             label = { Text("Vehicle Name (e.g., Model 3)") },
                             singleLine = true,
+                            isError = manualName.isNotEmpty() && trimmedName.isEmpty(),
+                            supportingText = if (manualName.isNotEmpty() && trimmedName.isEmpty()) {
+                                { Text("Enter a display name for your vehicle") }
+                            } else null,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("manual_vehicle_name_input")
                         )
                         OutlinedTextField(
                             value = manualMac,
-                            onValueChange = { manualMac = it },
+                            onValueChange = { manualMac = it.take(17) },
                             label = { Text("Bluetooth MAC (e.g., AA:BB:CC:DD:EE:FF)") },
                             singleLine = true,
+                            isError = macInputHasError,
+                            supportingText = {
+                                when {
+                                    macInputHasError -> Text("Enter 6 hex pairs like AA:BB:CC:DD:EE:FF")
+                                    macAlreadyExists -> Text("This MAC is already configured — saving updates its name & category")
+                                    else -> Text("Case-insensitive 48-bit Bluetooth address")
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("manual_vehicle_mac_input")
@@ -677,10 +904,10 @@ fun VehiclesScreen(
                         }
                         Button(
                             onClick = {
-                                onAddCustomVehicle(manualName, manualMac, manualCategory)
+                                onAddCustomVehicle(trimmedName, normalizedMac, manualCategory)
                                 showAddSheet = false
                             },
-                            enabled = manualName.isNotBlank() && manualMac.isNotBlank(),
+                            enabled = trimmedName.isNotBlank() && isMacValid,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("save_manual_vehicle_button")
@@ -689,7 +916,7 @@ fun VehiclesScreen(
                         }
                     }
                 }
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -698,15 +925,42 @@ fun VehiclesScreen(
     editingVehicle?.let { current ->
         VehicleRuleEditorSheet(
             vehicle = current,
-            globalFloor = state.settings.globalBatteryFloorPercent,
+            globalFloor = state.settings.globalBatteryFloorPercent.coerceIn(10, 50),
             onDismiss = { editingVehicle = null },
             onSave = { updated ->
                 onUpdateVehicle(updated)
                 editingVehicle = null
             },
-            onDelete = {
-                onRemoveVehicle(current.macAddress, current.displayName)
-                editingVehicle = null
+            onRequestDelete = {
+                vehiclePendingDelete = current
+            }
+        )
+    }
+
+    // Destructive Delete Confirmation Dialog
+    vehiclePendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { vehiclePendingDelete = null },
+            title = { Text("Remove ${target.displayName}?") },
+            text = {
+                Text("AutoSpot will stop automating Hotspot for ${target.displayName} (${target.macAddress}). Existing drive logs remain on your device.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onRemoveVehicle(target.macAddress, target.displayName)
+                        vehiclePendingDelete = null
+                        editingVehicle = null
+                    },
+                    modifier = Modifier.testTag("confirm_delete_vehicle_button")
+                ) {
+                    Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vehiclePendingDelete = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
@@ -719,7 +973,7 @@ private fun VehicleRuleEditorSheet(
     globalFloor: Int,
     onDismiss: () -> Unit,
     onSave: (VehicleProfile) -> Unit,
-    onDelete: () -> Unit
+    onRequestDelete: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var displayName by remember(vehicle.macAddress) { mutableStateOf(vehicle.displayName) }
@@ -728,11 +982,14 @@ private fun VehicleRuleEditorSheet(
     var requireCharging by remember(vehicle.macAddress) { mutableStateOf(vehicle.requireCharging) }
     var useCustomFloor by remember(vehicle.macAddress) { mutableStateOf(vehicle.customBatteryFloorPercent != null) }
     var customFloor by remember(vehicle.macAddress) {
-        mutableIntStateOf(vehicle.customBatteryFloorPercent ?: globalFloor)
+        mutableIntStateOf((vehicle.customBatteryFloorPercent ?: globalFloor).coerceIn(10, 50))
     }
     var quietEnabled by remember(vehicle.macAddress) { mutableStateOf(vehicle.quietHoursEnabled) }
-    var quietStart by remember(vehicle.macAddress) { mutableIntStateOf(vehicle.quietStartHour) }
-    var quietEnd by remember(vehicle.macAddress) { mutableIntStateOf(vehicle.quietEndHour) }
+    var quietStart by remember(vehicle.macAddress) { mutableIntStateOf(vehicle.quietStartHour.coerceIn(0, 23)) }
+    var quietEnd by remember(vehicle.macAddress) { mutableIntStateOf(vehicle.quietEndHour.coerceIn(0, 23)) }
+
+    val trimmedName = displayName.trim()
+    val nameInvalid = trimmedName.isEmpty()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -741,6 +998,8 @@ private fun VehicleRuleEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -755,7 +1014,7 @@ private fun VehicleRuleEditorSheet(
                     style = MaterialTheme.typography.headlineSmall
                 )
                 IconButton(
-                    onClick = onDelete,
+                    onClick = onRequestDelete,
                     modifier = Modifier.testTag("delete_vehicle_button")
                 ) {
                     Icon(
@@ -768,10 +1027,16 @@ private fun VehicleRuleEditorSheet(
 
             OutlinedTextField(
                 value = displayName,
-                onValueChange = { displayName = it },
+                onValueChange = { displayName = it.take(48) },
                 label = { Text("Display Name") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+                isError = nameInvalid,
+                supportingText = if (nameInvalid) {
+                    { Text("Vehicle name cannot be blank") }
+                } else null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("edit_vehicle_name_input")
             )
 
             Text(
@@ -811,11 +1076,25 @@ private fun VehicleRuleEditorSheet(
             HorizontalDivider()
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .toggleable(
+                        value = requireCharging,
+                        role = Role.Switch,
+                        onValueChange = { requireCharging = it }
+                    )
+                    .padding(vertical = 4.dp)
+                    .testTag("vehicle_require_charging_switch"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text("Require Car Charger", style = MaterialTheme.typography.titleSmall)
                     Text(
                         "Only auto-enable hotspot when Pixel is charging in this vehicle",
@@ -825,17 +1104,30 @@ private fun VehicleRuleEditorSheet(
                 }
                 Switch(
                     checked = requireCharging,
-                    onCheckedChange = { requireCharging = it },
-                    modifier = Modifier.testTag("vehicle_require_charging_switch")
+                    onCheckedChange = null
                 )
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .toggleable(
+                        value = useCustomFloor,
+                        role = Role.Switch,
+                        onValueChange = { useCustomFloor = it }
+                    )
+                    .padding(vertical = 4.dp)
+                    .testTag("vehicle_custom_floor_switch"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text("Custom Battery Floor", style = MaterialTheme.typography.titleSmall)
                     Text(
                         if (useCustomFloor) "Override global floor with $customFloor%" else "Using global floor ($globalFloor%)",
@@ -845,52 +1137,104 @@ private fun VehicleRuleEditorSheet(
                 }
                 Switch(
                     checked = useCustomFloor,
-                    onCheckedChange = { useCustomFloor = it }
+                    onCheckedChange = null
                 )
             }
             AnimatedVisibility(visible = useCustomFloor) {
                 Slider(
                     value = customFloor.toFloat(),
-                    onValueChange = { customFloor = it.roundToInt() },
+                    onValueChange = { raw ->
+                        customFloor = (((raw - 10f) / 5f).roundToInt() * 5 + 10).coerceIn(10, 50)
+                    },
                     valueRange = 10f..50f,
-                    steps = 7
+                    steps = 7,
+                    modifier = Modifier.semantics { stateDescription = "$customFloor%" }
                 )
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .toggleable(
+                        value = quietEnabled,
+                        role = Role.Switch,
+                        onValueChange = { quietEnabled = it }
+                    )
+                    .padding(vertical = 4.dp)
+                    .testTag("vehicle_quiet_hours_switch"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text("Quiet Hours Schedule", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Skip auto-hotspot during overnight hours (${formatHourLabel(quietStart)} – ${formatHourLabel(quietEnd)})",
+                        "Skip auto-hotspot between ${formatHourLabel(quietStart)} – ${formatHourLabel(quietEnd)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Switch(
                     checked = quietEnabled,
-                    onCheckedChange = { quietEnabled = it }
+                    onCheckedChange = null
                 )
             }
             AnimatedVisibility(visible = quietEnabled) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { quietStart = (quietStart + 1) % 24 },
-                        modifier = Modifier.weight(1f)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.foundation.layout.BoxWithConstraints(
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Start: ${formatHourLabel(quietStart)}")
+                        val useRow = maxWidth >= 320.dp
+                        if (useRow) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                HourStepperCard(
+                                    label = "Start",
+                                    hour = quietStart,
+                                    onDecrease = { quietStart = (quietStart + 23) % 24 },
+                                    onIncrease = { quietStart = (quietStart + 1) % 24 },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                HourStepperCard(
+                                    label = "End",
+                                    hour = quietEnd,
+                                    onDecrease = { quietEnd = (quietEnd + 23) % 24 },
+                                    onIncrease = { quietEnd = (quietEnd + 1) % 24 },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HourStepperCard(
+                                    label = "Start",
+                                    hour = quietStart,
+                                    onDecrease = { quietStart = (quietStart + 23) % 24 },
+                                    onIncrease = { quietStart = (quietStart + 1) % 24 },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                HourStepperCard(
+                                    label = "End",
+                                    hour = quietEnd,
+                                    onDecrease = { quietEnd = (quietEnd + 23) % 24 },
+                                    onIncrease = { quietEnd = (quietEnd + 1) % 24 },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
                     }
-                    OutlinedButton(
-                        onClick = { quietEnd = (quietEnd + 1) % 24 },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("End: ${formatHourLabel(quietEnd)}")
+                    if (quietStart == quietEnd) {
+                        Text(
+                            text = "Same start & end hour disables the quiet-hours window.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -899,7 +1243,7 @@ private fun VehicleRuleEditorSheet(
                 onClick = {
                     onSave(
                         vehicle.copy(
-                            displayName = displayName.trim().ifBlank { vehicle.displayName },
+                            displayName = trimmedName,
                             vehicleCategory = category.name,
                             gracePeriodSeconds = graceSeconds,
                             requireCharging = requireCharging,
@@ -910,13 +1254,63 @@ private fun VehicleRuleEditorSheet(
                         )
                     )
                 },
+                enabled = !nameInvalid,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("save_vehicle_rules_button")
             ) {
                 Text(stringResource(R.string.action_save))
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun HourStepperCard(
+    label: String,
+    hour: Int,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            IconButton(onClick = onDecrease) {
+                Icon(
+                    imageVector = Icons.Default.Remove,
+                    contentDescription = "Decrease $label hour"
+                )
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = formatHourLabel(hour),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+            }
+            IconButton(onClick = onIncrease) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Increase $label hour"
+                )
+            }
         }
     }
 }

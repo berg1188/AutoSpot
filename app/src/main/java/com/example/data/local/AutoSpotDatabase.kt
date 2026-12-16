@@ -30,5 +30,12 @@ abstract class AutoSpotDatabase : RoomDatabase() {
                     .also { instance = it }
             }
         }
+
+        fun createInMemory(context: Context): AutoSpotDatabase {
+            return Room.inMemoryDatabaseBuilder(
+                context.applicationContext,
+                AutoSpotDatabase::class.java
+            ).allowMainThreadQueries().build()
+        }
     }
 }

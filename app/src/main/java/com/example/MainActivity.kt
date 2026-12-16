@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.HealthAndSafety
@@ -34,6 +35,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -47,12 +49,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.system.PixelSystemProbes
 import com.example.ui.AutoSpotTab
 import com.example.ui.AutoSpotViewModel
 import com.example.ui.screens.DashboardScreen
@@ -89,14 +94,23 @@ private data class NavItemSpec(
 
 @Composable
 private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
+    val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var currentTab by rememberSaveable { mutableStateOf(AutoSpotTab.DASHBOARD) }
+    var pendingEnableMonitoring by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val showFeedback: (String) -> Unit = viewModel::showMessage
 
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.refreshSystemState()
+        if (pendingEnableMonitoring) {
+            pendingEnableMonitoring = false
+            if (PixelSystemProbes.hasBluetoothConnectPermission(context)) {
+                viewModel.setMonitoringEnabled(true)
+            }
+        }
     }
 
     val requestCorePermissions: () -> Unit = {
@@ -111,16 +125,19 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
         if (needed.isNotEmpty()) {
             permissionsLauncher.launch(needed.toTypedArray())
         } else {
+            pendingEnableMonitoring = false
             viewModel.refreshSystemState()
         }
     }
 
+    // Automatically refresh system probes, permissions, and Bluetooth state on resume from Settings
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshSystemState()
     }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarMessages.collect { message ->
+            snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message)
         }
     }
@@ -167,7 +184,17 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                ) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                }
+            },
             bottomBar = {
                 if (!useNavigationRail) {
                     NavigationBar {
@@ -183,7 +210,13 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                                         contentDescription = label
                                     )
                                 },
-                                label = { Text(label) },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 modifier = Modifier.testTag(item.testTag)
                             )
                         }
@@ -197,7 +230,11 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                     .padding(innerPadding)
             ) {
                 if (useNavigationRail) {
-                    NavigationRail(modifier = Modifier.fillMaxHeight()) {
+                    // innerPadding already applies safeDrawing insets around the Row
+                    NavigationRail(
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        modifier = Modifier.fillMaxHeight()
+                    ) {
                         navItems.forEach { item ->
                             val selected = currentTab == item.tab
                             val label = stringResource(item.labelRes)
@@ -210,7 +247,13 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                                         contentDescription = label
                                     )
                                 },
-                                label = { Text(label) },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 modifier = Modifier.testTag(item.testTag)
                             )
                         }
@@ -232,8 +275,10 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                             state = state,
                             onToggleMonitoring = { enabled ->
                                 if (enabled && state.diagnostics?.bluetoothPermissionGranted != true) {
+                                    pendingEnableMonitoring = true
                                     requestCorePermissions()
                                 } else {
+                                    pendingEnableMonitoring = false
                                     viewModel.setMonitoringEnabled(enabled)
                                 }
                             },
@@ -245,6 +290,7 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                             onUpdateChargingOverride = viewModel::updateOverrideWhenCharging,
                             onUpdateAutoDisableOnDisconnect = viewModel::updateAutoDisableOnDisconnect,
                             onUpdateMidDrivePause = viewModel::updatePauseMidDriveLowBattery,
+                            onShowMessage = showFeedback,
                             modifier = contentModifier
                         )
 
@@ -259,6 +305,7 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                             onRemoveVehicle = viewModel::removeVehicle,
                             onSetCarWifiConfirmed = viewModel::setCarWifiSavedConfirmed,
                             onSetQsTileConfirmed = viewModel::setQsTilePositionedConfirmed,
+                            onShowMessage = showFeedback,
                             modifier = contentModifier
                         )
 
@@ -269,6 +316,7 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                             onRunSelfTest = viewModel::runHotspotToggleTest,
                             onClearTrace = viewModel::clearTraceLog,
                             onToggleDynamicColor = viewModel::updateUseDynamicColor,
+                            onShowMessage = showFeedback,
                             modifier = contentModifier
                         )
 

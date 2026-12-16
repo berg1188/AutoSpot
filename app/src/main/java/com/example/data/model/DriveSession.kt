@@ -12,7 +12,7 @@ enum class SessionEndReason(val label: String) {
 
     companion object {
         fun fromName(name: String): SessionEndReason =
-            entries.firstOrNull { it.name == name } ?: DISCONNECTED
+            entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) } ?: DISCONNECTED
     }
 }
 
@@ -32,8 +32,11 @@ data class DriveSession(
     val hotspotAutoToggled: Boolean,
     val endReason: String = SessionEndReason.AUTO_OFF_GRACE.name
 ) {
+    val hasValidBatteryTelemetry: Boolean
+        get() = startBatteryPercent in 0..100 && endBatteryPercent in 0..100
+
     val batteryDeltaPercent: Int
-        get() = endBatteryPercent - startBatteryPercent
+        get() = if (hasValidBatteryTelemetry) endBatteryPercent - startBatteryPercent else 0
 
     val endReasonEnum: SessionEndReason
         get() = SessionEndReason.fromName(endReason)

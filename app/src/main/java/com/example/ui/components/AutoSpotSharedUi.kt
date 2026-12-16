@@ -1,5 +1,8 @@
 package com.example.ui.components
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -30,8 +33,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.ui.theme.TelemetryMediumStyle
 import com.example.ui.theme.TelemetrySmallStyle
 import java.text.SimpleDateFormat
@@ -63,7 +69,12 @@ fun formatBytes(bytes: Long): String {
     }
 }
 
+fun formatBatteryPercent(percent: Int): String {
+    return if (percent in 0..100) "$percent%" else "--%"
+}
+
 fun formatSessionDate(timestampMs: Long): String {
+    if (timestampMs <= 0L) return "Unknown time"
     val fmt = SimpleDateFormat("MMM d • h:mm a", Locale.getDefault())
     return fmt.format(Date(timestampMs))
 }
@@ -79,6 +90,27 @@ fun formatHourLabel(hour: Int): String {
     return "$display $suffix"
 }
 
+/**
+ * Safely invokes Android Settings navigation intents so missing system activities or
+ * restricted profiles never crash the app, and instead surface a clear fallback message.
+ */
+fun safeLaunchSettings(
+    context: Context,
+    targetLabel: String,
+    onError: (String) -> Unit,
+    launch: (Context) -> Unit
+) {
+    try {
+        launch(context)
+    } catch (_: ActivityNotFoundException) {
+        onError(context.getString(R.string.settings_unavailable_fallback, targetLabel))
+    } catch (_: SecurityException) {
+        onError(context.getString(R.string.settings_unavailable_fallback, targetLabel))
+    } catch (_: Exception) {
+        onError(context.getString(R.string.settings_unavailable_fallback, targetLabel))
+    }
+}
+
 @Composable
 fun AutomationPulseOrb(
     icon: ImageVector,
@@ -88,10 +120,21 @@ fun AutomationPulseOrb(
     isPulsing: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val animatedAccent by animateColorAsState(
+        targetValue = accentColor,
+        animationSpec = tween(durationMillis = 350),
+        label = "orb_accent"
+    )
+    val animatedContainer by animateColorAsState(
+        targetValue = containerColor,
+        animationSpec = tween(durationMillis = 350),
+        label = "orb_container"
+    )
+
     val infiniteTransition = rememberInfiniteTransition(label = "hotspot_pulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 0.85f,
-        targetValue = 1.45f,
+        targetValue = 1.48f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Restart
@@ -115,8 +158,12 @@ fun AutomationPulseOrb(
         if (isPulsing) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawCircle(
-                    color = accentColor.copy(alpha = pulseAlpha),
+                    color = animatedAccent.copy(alpha = pulseAlpha),
                     radius = (size.minDimension / 2f) * pulseScale
+                )
+                drawCircle(
+                    color = animatedAccent.copy(alpha = pulseAlpha * 0.5f),
+                    radius = (size.minDimension / 2f) * (0.85f + (pulseScale - 0.85f) * 0.55f)
                 )
             }
         }
@@ -124,14 +171,71 @@ fun AutomationPulseOrb(
             modifier = Modifier
                 .size(52.dp)
                 .clip(CircleShape)
-                .background(containerColor),
+                .background(animatedContainer),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = accentColor,
+                tint = animatedAccent,
                 modifier = Modifier.size(26.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun LivePulsingBeacon(
+    label: String,
+    accentColor: Color,
+    containerColor: Color,
+    contentDescription: String,
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "live_beacon")
+    val dotScale by infiniteTransition.animateFloat(
+        initialValue = 0.75f,
+        targetValue = 1.15f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "beacon_scale"
+    )
+    val dotAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "beacon_alpha"
+    )
+
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(100.dp),
+        modifier = modifier.semantics(mergeDescendants = true) {
+            this.contentDescription = contentDescription
+        }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Canvas(modifier = Modifier.size(8.dp)) {
+                drawCircle(
+                    color = accentColor.copy(alpha = dotAlpha),
+                    radius = (size.minDimension / 2f) * dotScale
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = accentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -167,7 +271,9 @@ fun StatusPill(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = contentColor
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -185,7 +291,7 @@ fun TelemetryMetricCell(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(18.dp),
-        modifier = modifier
+        modifier = modifier.semantics(mergeDescendants = true) {}
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
