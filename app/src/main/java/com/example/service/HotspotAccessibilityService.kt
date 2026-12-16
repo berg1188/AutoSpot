@@ -34,28 +34,46 @@ data class MatchedTileInfo(
  * Kept isolated so unit tests can verify tile label and state parsing across Android versions.
  */
 object HotspotTileMatcher {
-    private val hotspotKeywords = listOf(
+    private val exactHotspotLabels = setOf(
         "hotspot",
         "wi-fi hotspot",
         "wifi hotspot",
         "mobile hotspot",
-        "tethering"
+        "personal hotspot",
+        "tethering",
+        "wi-fi tethering"
     )
 
     private val excludedKeywords = listOf(
         "hotspot on",
         "autospot",
-        "instant hotspot"
+        "instant hotspot",
+        "hotspot settings",
+        "turning hotspot",
+        "turn off",
+        "paused",
+        "enabling",
+        "queued"
     )
 
     fun matchesHotspotLabel(text: CharSequence?, contentDescription: CharSequence?): Boolean {
-        val combined = listOfNotNull(text?.toString(), contentDescription?.toString())
-            .joinToString(" ")
-            .trim()
-            .lowercase()
-        if (combined.isBlank()) return false
+        val rawInputs = listOfNotNull(
+            text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+            contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        if (rawInputs.isEmpty()) return false
+
+        val combined = rawInputs.joinToString(" ").lowercase()
         if (excludedKeywords.any { combined.contains(it) }) return false
-        return hotspotKeywords.any { combined.contains(it) }
+
+        // Match only exact Quick Settings tile titles or comma/newline-delimited tile descriptions
+        // (e.g. "Hotspot", "Hotspot, Off", "Wi-Fi hotspot, 0 devices") — never full notification sentences.
+        val segments = rawInputs
+            .flatMap { it.lowercase().split(',', '\n', '.', '•', '|') }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        return segments.any { it in exactHotspotLabels }
     }
 
     private val deviceCountRegex = Regex("""\b(\d+|no)\s+devices?\b""")
@@ -350,46 +368,77 @@ class HotspotAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 400) {
+        while (queue.isNotEmpty() && visited < 700) {
             val node = queue.removeFirst()
             visited++
-            if (HotspotTileMatcher.matchesHotspotLabel(node.text, node.contentDescription)) {
-                val clickable = findClickableAncestor(node) ?: node
-                val signals = collectTileSubtreeSignals(clickable)
-                val primaryStateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    clickable.stateDescription ?: node.stateDescription ?: signals.stateDescriptions.firstOrNull()
-                } else {
-                    null
-                }
-                val (detectedOn, unavailable) = HotspotTileMatcher.parseTileActiveState(
-                    isChecked = clickable.isChecked || node.isChecked || signals.anyChecked,
-                    isSelected = clickable.isSelected || node.isSelected || signals.anySelected,
-                    stateDescription = primaryStateDesc,
-                    text = clickable.text ?: node.text,
-                    contentDescription = clickable.contentDescription ?: node.contentDescription,
-                    secondaryTexts = signals.allTexts + signals.stateDescriptions
-                )
-                val label = (node.text ?: node.contentDescription ?: "Hotspot").toString()
-                val debugSummary = buildList {
-                    signals.allTexts.distinct().forEach { add(it) }
-                    signals.stateDescriptions.distinct().forEach { if (!contains(it)) add("state=$it") }
-                    if (clickable.isChecked || node.isChecked || signals.anyChecked) add("checked")
-                    if (clickable.isSelected || node.isSelected || signals.anySelected) add("selected")
-                }.joinToString(" | ").ifBlank { "no-subtext" }
 
-                return MatchedTileInfo(
-                    node = clickable,
-                    label = label,
-                    debugStateSummary = debugSummary,
-                    detectedOn = detectedOn,
-                    isUnavailable = unavailable
-                )
+            // Prune SystemUI notification shade subtrees so ongoing notifications
+            // (e.g. "Turning Hotspot OFF in 1s..." or "Hotspot Settings") are never matched.
+            if (isNotificationContainer(node)) continue
+
+            if (HotspotTileMatcher.matchesHotspotLabel(node.text, node.contentDescription)) {
+                val clickable = findClickableAncestor(node)
+                if (clickable != null && !isInsideNotificationTree(clickable)) {
+                    val signals = collectTileSubtreeSignals(clickable)
+                    val primaryStateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        clickable.stateDescription ?: node.stateDescription ?: signals.stateDescriptions.firstOrNull()
+                    } else {
+                        null
+                    }
+                    val (detectedOn, unavailable) = HotspotTileMatcher.parseTileActiveState(
+                        isChecked = clickable.isChecked || node.isChecked || signals.anyChecked,
+                        isSelected = clickable.isSelected || node.isSelected || signals.anySelected,
+                        stateDescription = primaryStateDesc,
+                        text = clickable.text ?: node.text,
+                        contentDescription = clickable.contentDescription ?: node.contentDescription,
+                        secondaryTexts = signals.allTexts + signals.stateDescriptions
+                    )
+                    val label = (node.text ?: node.contentDescription ?: "Hotspot").toString()
+                    val debugSummary = buildList {
+                        signals.allTexts.distinct().forEach { add(it) }
+                        signals.stateDescriptions.distinct().forEach { if (!contains(it)) add("state=$it") }
+                        if (clickable.isChecked || node.isChecked || signals.anyChecked) add("checked")
+                        if (clickable.isSelected || node.isSelected || signals.anySelected) add("selected")
+                    }.joinToString(" | ").ifBlank { "no-subtext" }
+
+                    return MatchedTileInfo(
+                        node = clickable,
+                        label = label,
+                        debugStateSummary = debugSummary,
+                        detectedOn = detectedOn,
+                        isUnavailable = unavailable
+                    )
+                }
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it) }
             }
         }
         return null
+    }
+
+    private fun isNotificationContainer(node: AccessibilityNodeInfo): Boolean {
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+        if (viewId.isEmpty()) return false
+        return viewId.contains("notification_stack") ||
+            viewId.contains("expandable_notification") ||
+            viewId.contains("notification_container") ||
+            viewId.contains("status_bar_latest_event") ||
+            viewId.contains("notification_main_column") ||
+            viewId.contains("actions_container")
+    }
+
+    private fun isInsideNotificationTree(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 10) {
+            if (isNotificationContainer(current)) return true
+            val viewId = current.viewIdResourceName?.lowercase().orEmpty()
+            if (viewId.contains("notification") && !viewId.contains("qs")) return true
+            current = current.parent
+            depth++
+        }
+        return false
     }
 
     private data class TileSubtreeSignals(

@@ -87,8 +87,13 @@ class AutoSpotCoreLogicTest {
     fun hotspotTileMatcherMatchesPixelLabelsAndExcludesSelfTile() {
         assertTrue(HotspotTileMatcher.matchesHotspotLabel("Hotspot", "Hotspot, Off"))
         assertTrue(HotspotTileMatcher.matchesHotspotLabel(null, "Wi-Fi hotspot, On"))
+        assertTrue(HotspotTileMatcher.matchesHotspotLabel("Hotspot", "Hotspot, 0 devices"))
         assertFalse(HotspotTileMatcher.matchesHotspotLabel("AutoSpot", "AutoSpot, Armed"))
         assertFalse(HotspotTileMatcher.matchesHotspotLabel("Hotspot ON!", "Hotspot ON!"))
+        assertFalse(HotspotTileMatcher.matchesHotspotLabel("Turning Hotspot OFF in 1s...", null))
+        assertFalse(HotspotTileMatcher.matchesHotspotLabel("Hotspot Settings", null))
+        assertFalse(HotspotTileMatcher.matchesHotspotLabel("Model 3 • Hotspot ON", null))
+        assertFalse(HotspotTileMatcher.matchesHotspotLabel("Enabling Pixel Wi-Fi Hotspot automatically", null))
 
         val (isOn, unavailable) = HotspotTileMatcher.parseTileActiveState(
             isChecked = true,
