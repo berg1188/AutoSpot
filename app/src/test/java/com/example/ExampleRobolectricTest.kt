@@ -13,6 +13,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -29,6 +30,7 @@ import com.example.data.model.DriveSession
 import com.example.data.model.SessionEndReason
 import com.example.data.model.VehicleCategory
 import com.example.data.model.VehicleProfile
+import com.example.data.repository.DriveHistoryAnalytics
 import com.example.service.AutomationPhase
 import com.example.service.LiveAutomationState
 import com.example.service.TraceEntry
@@ -36,12 +38,15 @@ import com.example.system.PixelDiagnosticsSnapshot
 import com.example.ui.AutoSpotUiState
 import com.example.ui.components.formatBatteryPercent
 import com.example.ui.components.formatBytes
+import com.example.ui.components.formatDataRate
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatHourLabel
+import com.example.ui.components.formatShortBytes
+import com.example.ui.components.formatTimeRange
 import com.example.ui.components.safeLaunchSettings
 import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VehiclesScreen
 import com.example.ui.theme.AutoSpotTheme
 import org.junit.Assert.assertEquals
@@ -66,27 +71,27 @@ class ExampleRobolectricTest {
     fun `strings plurals and shared formatters handle singular plural and edge values`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("AutoSpot", context.getString(R.string.app_name))
-        assertEquals("Keep Hotspot ON", context.getString(R.string.action_keep_hotspot_on))
-        assertEquals("Cancel Auto-Off", context.getString(R.string.action_cancel_grace))
+        assertEquals("Keep Hotspot On", context.getString(R.string.action_keep_hotspot_on))
+        assertEquals("Turn On Anyway", context.getString(R.string.action_turn_on_anyway))
 
         assertEquals(
-            "Watching 1 configured vehicle",
+            "Watching 1 saved car",
             context.resources.getQuantityString(R.plurals.watching_configured_vehicles, 1, 1)
         )
         assertEquals(
-            "Watching 3 configured vehicles",
+            "Watching 3 saved cars",
             context.resources.getQuantityString(R.plurals.watching_configured_vehicles, 3, 3)
         )
         assertEquals(
-            "1 Configured Vehicle",
+            "1 Saved Car",
             context.resources.getQuantityString(R.plurals.configured_vehicles_count, 1, 1)
         )
         assertEquals(
-            "1 drive session logged locally",
+            "1 drive logged on phone",
             context.resources.getQuantityString(R.plurals.drive_sessions_logged, 1, 1)
         )
         assertEquals(
-            "1 automated drive",
+            "1 drive",
             context.resources.getQuantityString(R.plurals.automated_drives_count, 1, 1)
         )
 
@@ -95,10 +100,14 @@ class ExampleRobolectricTest {
         assertEquals("1h 01m", formatDuration(3660L))
         assertEquals("0 B", formatBytes(-10L))
         assertEquals("5.0 MB", formatBytes(5L * 1024L * 1024L))
+        assertEquals("0 B", formatShortBytes(0L))
+        assertEquals("1.50 GB", formatShortBytes(1_610_612_736L))
+        assertEquals("2.0 MB/min", formatDataRate(2L * 1024L * 1024L))
         assertEquals("--%", formatBatteryPercent(-1))
         assertEquals("87%", formatBatteryPercent(87))
         assertEquals("12 AM", formatHourLabel(0))
         assertEquals("11 PM", formatHourLabel(23))
+        assertTrue(formatTimeRange(1_700_000_000_000L, 1_700_000_600_000L).contains("–"))
 
         var fallbackMessage = ""
         safeLaunchSettings(
@@ -111,55 +120,52 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `mainActivity launches and navigates across all four tabs`() {
+    fun `mainActivity launches and navigates across three tabs and settings`() {
         ActivityScenario.launch(MainActivity::class.java).use {
             composeRule.waitForIdle()
             composeRule.onNodeWithText("AutoSpot").assertIsDisplayed()
-            composeRule.onNodeWithText("Pixel Hands-Free Vehicle Hotspot").assertIsDisplayed()
+            composeRule.onNodeWithText("Hands-free car hotspot").assertIsDisplayed()
 
-            composeRule.onNodeWithTag("nav_tab_vehicles").performClick()
+            composeRule.onNodeWithTag("nav_tab_cars").performClick()
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Vehicles & Setup").assertIsDisplayed()
-
-            composeRule.onNodeWithTag("nav_tab_diagnostics").performClick()
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("OS optimizations, permissions & live auto-toggle test").assertIsDisplayed()
-            composeRule.onNodeWithTag("refresh_diagnostics_button").assertIsDisplayed()
-            composeRule.onNodeWithText("Live Auto-Toggle Self-Test").assertIsDisplayed()
+            composeRule.onNodeWithText("Your Cars").assertIsDisplayed()
 
             composeRule.onNodeWithTag("nav_tab_history").performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithText("Drive History").assertIsDisplayed()
 
-            composeRule.onNodeWithTag("nav_tab_dashboard").performClick()
+            composeRule.onNodeWithTag("nav_tab_home").performClick()
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Pixel Hands-Free Vehicle Hotspot").assertIsDisplayed()
+            composeRule.onNodeWithText("Hands-free car hotspot").assertIsDisplayed()
+
+            composeRule.onNodeWithTag("open_settings_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Settings & Health").assertIsDisplayed()
+            composeRule.onNodeWithTag("refresh_diagnostics_button").assertIsDisplayed()
+
+            composeRule.onNodeWithTag("settings_back_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Hands-free car hotspot").assertIsDisplayed()
         }
     }
 
     @Test
-    fun `dashboard renders active live beacon grace countdown progress and phase callouts`() {
+    fun `dashboard hides idle telemetry and shows live drive grace and override callouts`() {
         val stateHolder = mutableStateOf(
             AutoSpotUiState(
                 vehicles = listOf(sampleVehicle()),
-                settings = GuardrailSettings(),
+                settings = GuardrailSettings(monitoringEnabled = true),
                 live = LiveAutomationState(
-                    isMonitorRunning = true,
+                    isMonitorRunning = false, // boot-deferred state must still show enabled switch
+                    isMonitoringEnabled = true,
                     isAccessibilityBound = true,
-                    phase = AutomationPhase.ACTIVE,
-                    connectedVehicleMac = "AA:BB:CC:DD:EE:FF",
-                    connectedVehicleName = "Rivian R1S",
-                    isHotspotActive = true,
-                    batteryPercent = 82,
-                    isCharging = true,
-                    chargingSource = "Car USB",
-                    sessionDurationSeconds = 125L,
-                    sessionMobileBytesDelta = 5L * 1024L * 1024L
+                    phase = AutomationPhase.IDLE
                 ),
                 diagnostics = readyDiagnostics()
             )
         )
         var cancelGraceCalls = 0
+        var overrideCalls = 0
         var openVehiclesCalls = 0
         var toggledMonitoring: Boolean? = null
 
@@ -172,32 +178,53 @@ class ExampleRobolectricTest {
                             state = uiState,
                             onToggleMonitoring = { toggledMonitoring = it },
                             onCancelGrace = { cancelGraceCalls++ },
+                            onOverrideGuardrail = { overrideCalls++ },
                             onManualToggleHotspot = {},
                             onOpenVehiclesSetup = { openVehiclesCalls++ },
-                            onOpenDiagnostics = {},
-                            onUpdateBatteryFloor = {},
-                            onUpdateChargingOverride = {},
-                            onUpdateAutoDisableOnDisconnect = {},
-                            onUpdateMidDrivePause = {}
+                            onOpenHistory = {},
+                            onOpenSettings = {}
                         )
                     }
                 }
             }
 
             composeRule.waitForIdle()
-            composeRule.onNodeWithTag("active_live_beacon").assertIsDisplayed()
-            composeRule.onNodeWithText("Connected to Rivian R1S").assertIsDisplayed()
-            composeRule.onNode(lazyListMatcher).performScrollToNode(hasText("2m 05s"))
-            composeRule.onNodeWithText("2m 05s").assertIsDisplayed()
-            composeRule.onNodeWithText("5.0 MB").assertIsDisplayed()
-            composeRule.onNodeWithText("82%").assertIsDisplayed()
+            // Idle telemetry must remain hidden while parked
+            composeRule.onNodeWithTag("live_telemetry_strip").assertDoesNotExist()
+            composeRule.onNodeWithText("Watching Rivian R1S").assertIsDisplayed()
 
-            // Verify whole-row toggleable switch toggles cleanly when clicked
+            // Verify whole-row switch toggles cleanly based on settings.monitoringEnabled
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("master_monitor_switch"))
             composeRule.onNodeWithTag("master_monitor_switch").performClick()
             assertEquals(false, toggledMonitoring)
 
-            // Transition to GRACE_COUNTDOWN and tap "Keep Hotspot ON"
+            // Transition to ACTIVE drive -> live telemetry strip appears
+            scenario.onActivity {
+                stateHolder.value = stateHolder.value.copy(
+                    live = stateHolder.value.live.copy(
+                        isMonitorRunning = true,
+                        phase = AutomationPhase.ACTIVE,
+                        connectedVehicleMac = "AA:BB:CC:DD:EE:FF",
+                        connectedVehicleName = "Rivian R1S",
+                        isHotspotActive = true,
+                        activeSessionStartMs = 1_700_000_000_000L,
+                        batteryPercent = 82,
+                        isCharging = true,
+                        chargingSource = "Car USB",
+                        sessionDurationSeconds = 125L,
+                        sessionMobileBytesDelta = 5L * 1024L * 1024L
+                    )
+                )
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("active_live_beacon").assertIsDisplayed()
+            composeRule.onNodeWithText("Connected to Rivian R1S").assertIsDisplayed()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("live_telemetry_strip"))
+            composeRule.onNodeWithText("2m 05s").assertIsDisplayed()
+            composeRule.onNodeWithText("5.0 MB").assertIsDisplayed()
+            composeRule.onNodeWithText("82%").assertIsDisplayed()
+
+            // Transition to GRACE_COUNTDOWN and tap "Keep Hotspot On"
             scenario.onActivity {
                 stateHolder.value = stateHolder.value.copy(
                     live = stateHolder.value.live.copy(
@@ -210,7 +237,7 @@ class ExampleRobolectricTest {
             composeRule.waitForIdle()
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("cancel_grace_button"))
             composeRule.onNodeWithTag("grace_countdown_banner").assertIsDisplayed()
-            composeRule.onNodeWithText("Hotspot OFF in 7s").assertIsDisplayed()
+            composeRule.onNodeWithText("Hotspot off in 7s").assertIsDisplayed()
             composeRule.onNodeWithTag("cancel_grace_button").performClick()
             assertEquals(1, cancelGraceCalls)
 
@@ -220,7 +247,7 @@ class ExampleRobolectricTest {
                     live = stateHolder.value.live.copy(
                         phase = AutomationPhase.WAITING_FOR_UNLOCK,
                         graceRemainingSeconds = null,
-                        lastOutcomeSummary = "Pixel is locked — will start hotspot automatically when unlocked"
+                        lastOutcomeSummary = "Phone is locked — hotspot will start as soon as you unlock"
                     )
                 )
             }
@@ -228,7 +255,7 @@ class ExampleRobolectricTest {
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("callout_waiting_for_unlock"))
             composeRule.onNodeWithTag("callout_waiting_for_unlock").assertIsDisplayed()
 
-            // Transition to GUARDRAIL_BLOCKED
+            // Transition to GUARDRAIL_BLOCKED -> verify "Turn On Anyway" button works
             scenario.onActivity {
                 stateHolder.value = stateHolder.value.copy(
                     live = stateHolder.value.live.copy(
@@ -238,8 +265,10 @@ class ExampleRobolectricTest {
                 )
             }
             composeRule.waitForIdle()
-            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("callout_guardrail_blocked"))
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("override_guardrail_button"))
             composeRule.onNodeWithTag("callout_guardrail_blocked").assertIsDisplayed()
+            composeRule.onNodeWithTag("override_guardrail_button").performClick()
+            assertEquals(1, overrideCalls)
 
             // Transition to FALLBACK_REQUIRED and 0-vehicle empty state
             scenario.onActivity {
@@ -248,9 +277,10 @@ class ExampleRobolectricTest {
                     live = stateHolder.value.live.copy(
                         phase = AutomationPhase.FALLBACK_REQUIRED,
                         isAccessibilityBound = false,
+                        connectedVehicleMac = null,
                         connectedVehicleName = null,
                         guardrailStatusNote = null,
-                        lastOutcomeSummary = "Accessibility engine is not enabled"
+                        lastOutcomeSummary = "Auto-toggle helper is not enabled"
                     )
                 )
             }
@@ -258,17 +288,17 @@ class ExampleRobolectricTest {
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("callout_fallback_required"))
             composeRule.onNodeWithTag("callout_fallback_required").assertIsDisplayed()
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("manage_vehicles_button"))
-            composeRule.onNodeWithText("No Configured Vehicles Yet").assertIsDisplayed()
+            composeRule.onNodeWithText("No Cars Added Yet").assertIsDisplayed()
             composeRule.onNodeWithTag("manage_vehicles_button").performClick()
             assertEquals(1, openVehiclesCalls)
         }
     }
 
     @Test
-    fun `vehicles screen verifies celebratory readiness mac validation and delete confirmation`() {
+    fun vehiclesScreenVerifies4StepSetupTipsCollapsibleRulesAndDeleteConfirmation() {
         val longNameVehicle = sampleVehicle(
             mac = "11:22:33:44:55:66",
-            name = "2026 Rivian R1S Quad-Motor Long Range Adventure Edition",
+            name = "2026 Tesla Model Y Long Range",
             requireCharging = true,
             customFloor = 30,
             quietHours = true,
@@ -276,14 +306,12 @@ class ExampleRobolectricTest {
         )
         var removedMac: String? = null
         var addedManualMac: String? = null
+        var dismissedTips = false
 
         val stateHolder = mutableStateOf(
             AutoSpotUiState(
                 vehicles = listOf(longNameVehicle),
-                settings = GuardrailSettings(
-                    carWifiSavedConfirmed = true,
-                    qsTilePositionedConfirmed = true
-                ),
+                settings = GuardrailSettings(),
                 diagnostics = readyDiagnostics()
             )
         )
@@ -302,8 +330,7 @@ class ExampleRobolectricTest {
                             onToggleVehicleEnabled = { _, _ -> },
                             onUpdateVehicle = {},
                             onRemoveVehicle = { mac, _ -> removedMac = mac },
-                            onSetCarWifiConfirmed = {},
-                            onSetQsTileConfirmed = {}
+                            onDismissTips = { dismissedTips = true }
                         )
                     }
                 }
@@ -312,20 +339,23 @@ class ExampleRobolectricTest {
             composeRule.waitForIdle()
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("toggle_setup_checklist"))
             composeRule.onNodeWithTag("setup_all_done_badge", useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("cars_pro_tips_card"))
+            composeRule.onNodeWithTag("dismiss_tips_button").performClick()
+            assertTrue(dismissedTips)
+
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("vehicle_card_11:22:33:44:55:66"))
-            composeRule.onNodeWithText("1 automated drive").assertIsDisplayed()
+            composeRule.onNodeWithText("1 drive").assertIsDisplayed()
             composeRule.onNodeWithText("Charger Required").assertIsDisplayed()
             composeRule.onNodeWithText("Floor 30%").assertIsDisplayed()
 
-            // Open Edit Rules and verify destructive confirmation dialog prevents accidental delete
             composeRule.onNodeWithTag("edit_vehicle_rules_11:22:33:44:55:66").performClick()
             composeRule.waitForIdle()
+            composeRule.onNodeWithTag("toggle_advanced_car_rules").assertIsDisplayed()
             composeRule.onNodeWithTag("delete_vehicle_button").performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("confirm_delete_vehicle_button").assertIsDisplayed().performClick()
             assertEquals("11:22:33:44:55:66", removedMac)
 
-            // Open Add sheet and verify MAC validation blocks invalid MAC
             composeRule.onNodeWithTag("add_vehicle_button").performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("toggle_manual_vehicle_entry").performScrollTo().performClick()
@@ -335,7 +365,6 @@ class ExampleRobolectricTest {
             composeRule.onNodeWithTag("save_manual_vehicle_button").performScrollTo().assertIsNotEnabled()
         }
 
-        // Fresh launch for valid manual MAC addition
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
@@ -348,9 +377,7 @@ class ExampleRobolectricTest {
                             onAddCustomVehicle = { _, mac, _ -> addedManualMac = mac },
                             onToggleVehicleEnabled = { _, _ -> },
                             onUpdateVehicle = {},
-                            onRemoveVehicle = { _, _ -> },
-                            onSetCarWifiConfirmed = {},
-                            onSetQsTileConfirmed = {}
+                            onRemoveVehicle = { _, _ -> }
                         )
                     }
                 }
@@ -368,7 +395,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `diagnostics screen shows readiness gauge trace console and failed check ctas`() {
+    fun settingsScreenShowsBatteryRulesReadinessGaugeAndCollapsibleTroubleshooting() {
         var selfTestRuns = 0
         val partialDiag = PixelDiagnosticsSnapshot(
             bluetoothPermissionGranted = false,
@@ -388,8 +415,8 @@ class ExampleRobolectricTest {
             diagnostics = partialDiag,
             live = LiveAutomationState(
                 traceLog = listOf(
-                    TraceEntry("10:15:01", "Pixel is locked — will start hotspot automatically when unlocked"),
-                    TraceEntry("10:15:02", "Accessibility engine is not enabled", isError = true)
+                    TraceEntry("10:15:01", "Phone is locked — hotspot will start as soon as you unlock"),
+                    TraceEntry("10:15:02", "Auto-toggle helper is not enabled", isError = true)
                 )
             )
         )
@@ -398,12 +425,17 @@ class ExampleRobolectricTest {
             scenario.onActivity { activity ->
                 activity.setContent {
                     AutoSpotTheme(dynamicColor = false) {
-                        DiagnosticsScreen(
+                        SettingsScreen(
                             state = uiState,
+                            onBack = {},
                             onRefresh = {},
                             onRequestPermissions = {},
                             onRunSelfTest = { selfTestRuns++ },
                             onClearTrace = {},
+                            onUpdateBatteryFloor = {},
+                            onUpdateChargingOverride = {},
+                            onUpdateAutoDisableOnDisconnect = {},
+                            onUpdateMidDrivePause = {},
                             onToggleDynamicColor = {}
                         )
                     }
@@ -411,15 +443,14 @@ class ExampleRobolectricTest {
             }
 
             composeRule.waitForIdle()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("battery_floor_slider"))
+            composeRule.onNodeWithTag("battery_floor_slider").assertIsDisplayed()
+
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("readiness_gauge"))
             composeRule.onNodeWithTag("readiness_gauge").assertIsDisplayed()
-            composeRule.onNodeWithText("20%").assertIsDisplayed()
-            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_console_surface"))
-            composeRule.onNodeWithTag("self_test_console_surface").assertIsDisplayed()
-            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_guidance_banner"))
-            composeRule.onNodeWithTag("self_test_guidance_banner").assertIsDisplayed()
-            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_on_button"))
-            composeRule.onNodeWithTag("self_test_on_button").performClick()
-            assertEquals(1, selfTestRuns)
+            composeRule.onNode(
+                hasTestTag("readiness_gauge") and hasAnyDescendant(hasText("20%"))
+            ).assertIsDisplayed()
 
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("diag_open_accessibility"))
             composeRule.onNodeWithTag("diag_open_accessibility").assertIsDisplayed()
@@ -427,43 +458,63 @@ class ExampleRobolectricTest {
             composeRule.onNodeWithTag("diag_fix_battery_button").assertIsDisplayed()
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("diag_grant_bt_button"))
             composeRule.onNodeWithTag("diag_grant_bt_button").assertIsDisplayed()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("diag_open_extend_unlock_button"))
+            composeRule.onNodeWithTag("diag_open_extend_unlock_button").assertIsDisplayed()
+
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_console_surface"))
+            composeRule.onNodeWithTag("self_test_console_surface").assertIsDisplayed()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_guidance_banner"))
+            composeRule.onNodeWithTag("self_test_guidance_banner").assertIsDisplayed()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_on_button"))
+            composeRule.onNodeWithTag("self_test_on_button").performClick()
+            assertEquals(1, selfTestRuns)
         }
     }
 
     @Test
-    fun `history screen resets stale vehicle filter and confirms clear all`() {
+    fun historyScreenShowsDailyChartRangeFiltersExpandableDriveDetailsAndStaleReset() {
+        val nowMs = System.currentTimeMillis()
         val model3Session = DriveSession(
             id = 1L,
             vehicleMac = "AA:BB:CC:DD:EE:01",
             vehicleName = "Model 3",
-            startedAt = 1_700_000_000_000L,
-            endedAt = 1_700_000_600_000L,
+            startedAt = nowMs - 1_200_000L,
+            endedAt = nowMs - 600_000L,
             durationSeconds = 600L,
             mobileBytesDelta = 12_000_000L,
             startBatteryPercent = 80,
             endBatteryPercent = 78,
             wasCharging = false,
             hotspotAutoToggled = true,
-            endReason = SessionEndReason.AUTO_OFF_GRACE.name
+            endReason = SessionEndReason.AUTO_OFF_GRACE.name,
+            mobileRxBytesDelta = 10_000_000L,
+            mobileTxBytesDelta = 2_000_000L,
+            hotspotActiveSeconds = 590L,
+            chargingSource = "On Battery"
         )
         val rivianSession = DriveSession(
             id = 2L,
             vehicleMac = "AA:BB:CC:DD:EE:02",
             vehicleName = "Rivian R1S",
-            startedAt = 1_700_010_000_000L,
-            endedAt = 1_700_010_900_000L,
+            startedAt = nowMs - 2L * 86_400_000L,
+            endedAt = nowMs - 2L * 86_400_000L + 900_000L,
             durationSeconds = 900L,
             mobileBytesDelta = 24_000_000L,
             startBatteryPercent = 50,
             endBatteryPercent = 56,
             wasCharging = true,
             hotspotAutoToggled = true,
-            endReason = SessionEndReason.BATTERY_GUARDRAIL.name
+            endReason = SessionEndReason.BATTERY_GUARDRAIL.name,
+            mobileRxBytesDelta = 20_000_000L,
+            mobileTxBytesDelta = 4_000_000L,
+            hotspotActiveSeconds = 880L,
+            chargingSource = "Car USB"
         )
         val stateHolder = mutableStateOf(
             AutoSpotUiState(sessions = listOf(model3Session, rivianSession))
         )
         var clearedAll = false
+        var deletedId: Long? = null
 
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -472,7 +523,7 @@ class ExampleRobolectricTest {
                     AutoSpotTheme(dynamicColor = false) {
                         HistoryScreen(
                             state = uiState,
-                            onDeleteSession = {},
+                            onDeleteSession = { deletedId = it },
                             onClearAllSessions = { clearedAll = true }
                         )
                     }
@@ -480,6 +531,12 @@ class ExampleRobolectricTest {
             }
 
             composeRule.waitForIdle()
+            composeRule.onNodeWithTag("history_range_7d").assertIsDisplayed()
+            composeRule.onNodeWithTag("history_range_30d").assertIsDisplayed()
+            composeRule.onNodeWithTag("history_range_all").assertIsDisplayed()
+            composeRule.onNodeWithTag("daily_usage_chart_card").assertIsDisplayed()
+
+            // Filter by Model 3
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("filter_vehicle_Model 3"))
             composeRule.onNodeWithTag("filter_vehicle_Model 3").performClick()
             composeRule.waitForIdle()
@@ -487,13 +544,33 @@ class ExampleRobolectricTest {
             composeRule.onNodeWithTag("session_card_1").assertIsDisplayed()
             composeRule.onNodeWithTag("session_card_2").assertDoesNotExist()
 
-            // Remove Model 3 session while Model 3 filter was active -> filter must reset cleanly
+            // Expand drive #1 to inspect detailed RX/TX breakdown & delete CTA
+            composeRule.onNodeWithTag("session_card_1").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("delete_session_1"))
+            composeRule.onNodeWithTag("session_detail_1", useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNodeWithText("Power: On Battery", substring = true, useUnmergedTree = true).assertIsDisplayed()
+
+            // Tap day bar for Model 3's day -> shows selected_day_filter_chip
+            val dayKey1 = DriveHistoryAnalytics.startOfDayEpochMs(model3Session.startedAt)
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("chart_day_bar_$dayKey1"))
+            composeRule.onNodeWithTag("chart_day_bar_$dayKey1").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("selected_day_filter_chip"))
+            composeRule.onNodeWithTag("selected_day_filter_chip").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            // Remove Model 3 session while Model 3 filter was active -> filter resets cleanly
             scenario.onActivity {
                 stateHolder.value = AutoSpotUiState(sessions = listOf(rivianSession))
             }
             composeRule.waitForIdle()
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("session_card_2"))
-            composeRule.onNodeWithTag("session_card_2").assertIsDisplayed()
+            composeRule.onNodeWithTag("session_card_2").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("delete_session_2"))
+            composeRule.onNodeWithTag("delete_session_2").performClick()
+            assertEquals(2L, deletedId)
 
             // Verify clear history confirmation dialog
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("clear_history_button"))

@@ -31,27 +31,47 @@ class BootCompletedReceiver : BroadcastReceiver() {
                     }.getOrDefault(false)
                     val hasBtPerm = PixelSystemProbes.hasBluetoothConnectPermission(appContext)
 
+                    LiveAutomationBus.update {
+                        it.copy(
+                            isMonitoringEnabled = settings.monitoringEnabled,
+                            qsTileVerified = it.qsTileVerified || settings.qsSelfTestVerified
+                        )
+                    }
+
                     if (settings.monitoringEnabled && hasEnabledVehicle && hasBtPerm) {
                         val started = VehicleMonitorForegroundService.startSafely(appContext)
                         if (started) {
-                            LiveAutomationBus.appendTrace("Boot completed — background vehicle monitor armed")
+                            LiveAutomationBus.appendTrace("Boot completed — ready for your car")
                         } else {
                             // Android 15+ restricts connectedDevice FGS launch directly from BOOT_COMPLETED;
                             // BluetoothConnectionReceiver & QS Tile remain armed to wake on car connection.
                             LiveAutomationBus.update {
                                 it.copy(
                                     isMonitorRunning = false,
+                                    isMonitoringEnabled = true,
                                     phase = AutomationPhase.IDLE,
-                                    lastOutcomeSummary = "Bluetooth receiver armed (waiting for car connection)"
+                                    lastOutcomeSummary = "Ready — waiting for your car"
                                 )
                             }
                             LiveAutomationBus.appendTrace(
-                                "Boot completed — Bluetooth receiver armed (OS deferred background service until car connects)"
+                                "Boot completed — Bluetooth detection ready for next drive"
                             )
                         }
                     } else if (!settings.monitoringEnabled) {
                         LiveAutomationBus.update {
-                            it.copy(isMonitorRunning = false, phase = AutomationPhase.PAUSED)
+                            it.copy(
+                                isMonitorRunning = false,
+                                isMonitoringEnabled = false,
+                                phase = AutomationPhase.PAUSED
+                            )
+                        }
+                    } else {
+                        LiveAutomationBus.update {
+                            it.copy(
+                                isMonitorRunning = false,
+                                isMonitoringEnabled = true,
+                                phase = AutomationPhase.IDLE
+                            )
                         }
                     }
                 }

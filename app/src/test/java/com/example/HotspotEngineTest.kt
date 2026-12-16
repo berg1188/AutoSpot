@@ -41,6 +41,8 @@ class HotspotEngineTest {
     @Test
     fun matchesPixelAndOemTileLabelsWithNormalizedUnicode() {
         assertTrue(HotspotTileMatcher.matchesHotspotLabel("Hotspot", "Hotspot, Off"))
+        assertTrue(HotspotTileMatcher.matchesHotspotLabel("Hotspot", "Hotspot on"))
+        assertTrue(HotspotTileMatcher.matchesHotspotLabel("Wi-Fi hotspot", "Wi-Fi hotspot on"))
         assertTrue(HotspotTileMatcher.matchesHotspotLabel("Wi-Fi hotspot", null))
         assertTrue(HotspotTileMatcher.matchesHotspotLabel("Wi\u2011Fi hotspot", "Wi\u2011Fi hotspot, 0 devices"))
         assertTrue(HotspotTileMatcher.matchesHotspotLabel("Mobile Hotspot", "Mobile Hotspot\nOn"))
@@ -592,7 +594,6 @@ class HotspotEngineTest {
         assertFalse(PixelSystemProbes.hasBluetoothConnectPermission(deniedContext))
         assertTrue(PixelSystemProbes.getPairedBluetoothDevices(deniedContext).isEmpty())
         assertTrue(PixelSystemProbes.queryConnectedBluetoothAudioDevices(deniedContext).isEmpty())
-        assertTrue(PixelSystemProbes.getConnectedBluetoothAudioMacs(deniedContext).isEmpty())
     }
 
     @Test

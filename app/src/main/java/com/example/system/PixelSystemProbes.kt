@@ -17,7 +17,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.TrafficStats
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -157,6 +156,45 @@ object PixelSystemProbes {
         }
     }
 
+    @Suppress("DEPRECATION")
+    fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun safeDeviceName(context: Context, device: BluetoothDevice): String? {
+        return try {
+            if (hasBluetoothConnectPermission(context)) device.name else null
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun safeDeviceType(context: Context, device: BluetoothDevice): Int {
+        return try {
+            if (hasBluetoothConnectPermission(context)) {
+                device.type
+            } else {
+                BluetoothDevice.DEVICE_TYPE_UNKNOWN
+            }
+        } catch (_: SecurityException) {
+            BluetoothDevice.DEVICE_TYPE_UNKNOWN
+        } catch (_: Exception) {
+            BluetoothDevice.DEVICE_TYPE_UNKNOWN
+        }
+    }
+
     internal fun buildPairedDeviceInfo(
         name: String?,
         macAddress: String?,
@@ -270,14 +308,6 @@ object PixelSystemProbes {
         }
     }
 
-    suspend fun getConnectedBluetoothAudioMacs(
-        context: Context,
-        timeoutMs: Long = 1500L
-    ): Set<String> {
-        return queryConnectedBluetoothAudioDevices(context, timeoutMs)
-            .mapTo(linkedSetOf()) { it.macAddress }
-    }
-
     @SuppressLint("MissingPermission")
     private suspend fun querySingleProfileDevices(
         appContext: Context,
@@ -339,7 +369,6 @@ object PixelSystemProbes {
 
                 val onConnected: (P) -> Unit = { proxy ->
                     if (!finished.compareAndSet(false, true)) {
-                        // Timed out or cancelled before binder connected: close immediately to avoid leak.
                         runCatching { closeProxy(proxy) }
                     } else {
                         proxyRef.set(proxy)
@@ -452,7 +481,6 @@ object PixelSystemProbes {
                     }
                     if (needCapacityFallback) {
                         val rawCapacity = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                        // Guard against unconfigured test shadows returning 0 with unknown status when no sticky intent exists
                         if (rawCapacity in 1..100 || (rawCapacity == 0 && (intent != null || bmStatus > 0))) {
                             fallbackCapacity = rawCapacity
                         }
@@ -475,22 +503,6 @@ object PixelSystemProbes {
             fallbackCapacity = fallbackCapacity,
             fallbackIsCharging = fallbackIsCharging
         )
-    }
-
-    fun readCurrentMobileBytes(): Long {
-        return try {
-            val tx = TrafficStats.getMobileTxBytes()
-            val rx = TrafficStats.getMobileRxBytes()
-            if (tx == TrafficStats.UNSUPPORTED.toLong() || rx == TrafficStats.UNSUPPORTED.toLong()) {
-                return 0L
-            }
-            if (tx < 0L || rx < 0L) {
-                return 0L
-            }
-            (tx + rx).coerceAtLeast(0L)
-        } catch (_: Exception) {
-            0L
-        }
     }
 
     fun isSoftApInterfaceName(name: String?): Boolean {
@@ -607,10 +619,16 @@ object PixelSystemProbes {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return false
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+                return true
+            }
+            @Suppress("DEPRECATION")
+            cm.allNetworks.any { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@any false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
         } catch (_: Exception) {
             false
         }
@@ -643,6 +661,28 @@ object PixelSystemProbes {
         }
     }
 
+    /**
+     * Briefly wakes the screen when the device is NOT securely locked (e.g. Extend Unlock /
+     * Trusted Device with the car) so Quick Settings can be expanded hands-free from a pocket/purse.
+     */
+    @Suppress("DEPRECATION")
+    fun wakeScreenBriefly(context: Context, timeoutMs: Long = 4500L): PowerManager.WakeLock? {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+            val wakeLock = pm.newWakeLock(
+                PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "AutoSpot:QuickSettingsWake"
+            )
+            wakeLock.setReferenceCounted(false)
+            wakeLock.acquire(timeoutMs.coerceAtLeast(1000L))
+            wakeLock
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun captureDiagnostics(context: Context): PixelDiagnosticsSnapshot {
         val activeIface = detectActiveHotspotInterface()
         val manufacturer = Build.MANUFACTURER.orEmpty()
@@ -652,7 +692,7 @@ object PixelSystemProbes {
         val deviceLabel = listOf(manufacturer, model)
             .filter { it.isNotEmpty() }
             .joinToString(" ")
-            .ifBlank { "Android Device" }
+            .ifBlank { "Android Phone" }
         return PixelDiagnosticsSnapshot(
             bluetoothPermissionGranted = hasBluetoothConnectPermission(context),
             notificationPermissionGranted = hasNotificationPermission(context),
@@ -725,9 +765,22 @@ object PixelSystemProbes {
         )
     }
 
+    fun openExtendUnlockSettings(context: Context) {
+        startActivitySafely(
+            context,
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+    }
+
+    @SuppressLint("BatteryLife")
     fun openBatteryOptimizationSettings(context: Context) {
         startActivitySafely(
             context,
+            Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}")
+            ),
             Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
             Intent(
                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

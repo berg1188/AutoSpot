@@ -25,14 +25,13 @@ import androidx.core.app.ServiceCompat
 import com.example.AutoSpotApplication
 import com.example.MainActivity
 import com.example.R
-import com.example.data.local.GuardrailSettings
 import com.example.data.model.DriveSession
 import com.example.data.model.SessionEndReason
 import com.example.data.model.VehicleProfile
 import com.example.data.repository.AutoSpotRepository
 import com.example.data.repository.GuardrailBlockCode
 import com.example.data.repository.GuardrailEvaluation
-import com.example.data.repository.GuardrailEvaluator
+import com.example.system.BatteryTelemetry
 import com.example.system.PixelSystemProbes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,806 +47,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Calendar
 
-/**
- * Pure TrafficStats delta tracker that safely handles TrafficStats.UNSUPPORTED (-1L),
- * late baseline availability, negative deltas, and counter resets/wraps by clamping to >= 0.
- */
-class TrafficStatsDeltaTracker {
-    private var lastSampleTotal: Long? = null
-    var accumulatedDeltaBytes: Long = 0L
-        private set
-
-    fun reset(txBytes: Long = UNSUPPORTED, rxBytes: Long = UNSUPPORTED) {
-        accumulatedDeltaBytes = 0L
-        lastSampleTotal = combineValidBytes(txBytes, rxBytes)
-    }
-
-    fun sample(txBytes: Long, rxBytes: Long): Long {
-        val current = combineValidBytes(txBytes, rxBytes) ?: return accumulatedDeltaBytes
-        val previous = lastSampleTotal
-        if (previous == null) {
-            lastSampleTotal = current
-            return accumulatedDeltaBytes
-        }
-        if (current >= previous) {
-            val diff = current - previous
-            accumulatedDeltaBytes = if (Long.MAX_VALUE - accumulatedDeltaBytes >= diff) {
-                accumulatedDeltaBytes + diff
-            } else {
-                Long.MAX_VALUE
-            }
-        }
-        // If current < previous (counter wrap or modem reset), clamp step delta to 0
-        // and re-anchor lastSampleTotal so subsequent traffic continues accumulating >= 0.
-        lastSampleTotal = current
-        return accumulatedDeltaBytes
-    }
-
-    companion object {
-        const val UNSUPPORTED = -1L
-
-        fun combineValidBytes(txBytes: Long, rxBytes: Long): Long? {
-            if (txBytes < 0L || rxBytes < 0L) return null
-            return if (Long.MAX_VALUE - txBytes >= rxBytes) txBytes + rxBytes else Long.MAX_VALUE
-        }
-
-        fun clampDelta(startBytes: Long, endBytes: Long): Long {
-            if (startBytes < 0L || endBytes < 0L || endBytes < startBytes) return 0L
-            return endBytes - startBytes
-        }
-    }
-}
-
-data class EndedSessionInfo(
-    val session: DriveSession,
-    val wasWaitingForUnlockOn: Boolean
-)
-
-sealed interface ConnectOutcome {
-    data object Ignored : ConnectOutcome
-    data class IgnoredDisabled(val vehicle: VehicleProfile) : ConnectOutcome
-    data class AlreadyActive(val vehicle: VehicleProfile) : ConnectOutcome
-    data class ResumedFromGrace(val vehicle: VehicleProfile, val restoredPhase: AutomationPhase) : ConnectOutcome
-    data class ResumedFromManualHold(val vehicle: VehicleProfile, val restoredPhase: AutomationPhase) : ConnectOutcome
-    data class Blocked(
-        val vehicle: VehicleProfile,
-        val evaluation: GuardrailEvaluation.Blocked,
-        val isDuplicate: Boolean
-    ) : ConnectOutcome
-    data class StartNewSession(
-        val vehicle: VehicleProfile,
-        val evaluation: GuardrailEvaluation.Allowed
-    ) : ConnectOutcome
-    data class SwitchedToAllowedVehicle(
-        val previousEnded: EndedSessionInfo?,
-        val triggerHotspotOffPrevious: Boolean,
-        val newVehicle: VehicleProfile,
-        val evaluation: GuardrailEvaluation.Allowed
-    ) : ConnectOutcome
-    data class SwitchedToBlockedVehicle(
-        val previousEnded: EndedSessionInfo?,
-        val triggerHotspotOffPrevious: Boolean,
-        val newVehicle: VehicleProfile,
-        val evaluation: GuardrailEvaluation.Blocked
-    ) : ConnectOutcome
-    data class DisabledWhileActive(val previousEnded: EndedSessionInfo?) : ConnectOutcome
-    data object ClearedBlocked : ConnectOutcome
-}
-
-sealed interface ToggleOnOutcome {
-    data object StaleSession : ToggleOnOutcome
-    data object Active : ToggleOnOutcome
-    data class WaitingForUnlock(val reason: String) : ToggleOnOutcome
-    data class FallbackRequired(val reason: String) : ToggleOnOutcome
-}
-
-sealed interface DisconnectOutcome {
-    data object Ignore : DisconnectOutcome
-    data object IgnoreOtherProfileStillActive : DisconnectOutcome
-    data class ClearedBlockedVehicle(val mac: String) : DisconnectOutcome
-    data class CancelledPendingUnlockAndEnded(val ended: EndedSessionInfo?) : DisconnectOutcome
-    data class FinishImmediately(val ended: EndedSessionInfo?, val triggerHotspotOff: Boolean) : DisconnectOutcome
-    data class StartGraceCountdown(val vehicle: VehicleProfile, val graceSeconds: Int) : DisconnectOutcome
-}
-
-sealed interface CancelGraceOutcome {
-    data object NotInGrace : CancelGraceOutcome
-    data class Cancelled(val vehicle: VehicleProfile, val restoredPhase: AutomationPhase) : CancelGraceOutcome
-}
-
-sealed interface UnlockOutcome {
-    data object NothingPending : UnlockOutcome
-    data object CancelledDisconnected : UnlockOutcome
-    data class CancelledDisabled(val ended: EndedSessionInfo?) : UnlockOutcome
-    data class BlockedByGuardrail(
-        val vehicle: VehicleProfile,
-        val evaluation: GuardrailEvaluation.Blocked
-    ) : UnlockOutcome
-    data class ProceedEnableHotspot(
-        val vehicle: VehicleProfile,
-        val evaluation: GuardrailEvaluation.Allowed
-    ) : UnlockOutcome
-    data object CancelledReconnected : UnlockOutcome
-    data object ProceedDisableHotspot : UnlockOutcome
-}
-
-sealed interface BatteryUpdateOutcome {
-    data object TelemetryOnly : BatteryUpdateOutcome
-    data class ReevaluateBlockedVehicle(val mac: String) : BatteryUpdateOutcome
-    data class MidDriveLowBatteryShutoff(
-        val endedSession: EndedSessionInfo?,
-        val vehicle: VehicleProfile,
-        val floorPercent: Int,
-        val waitForChargerToResume: Boolean
-    ) : BatteryUpdateOutcome
-}
-
-/**
- * Pure, deterministic state machine for vehicle monitoring, multi-profile BT handling,
- * grace countdowns, lockscreen handoff, battery guardrails, and DriveSession snapshots.
- */
-class VehicleMonitorStateEngine {
-
-    var activeVehicle: VehicleProfile? = null
-        private set
-    var sessionStartEpochMs: Long = 0L
-        private set
-    var sessionStartElapsedMs: Long = 0L
-        private set
-    var sessionStartBattery: Int = 100
-        private set
-    var sessionWasCharging: Boolean = false
-        private set
-    var sessionHotspotAutoToggled: Boolean = false
-        private set
-    var pendingBlockedVehicleMac: String? = null
-        private set
-    var pendingBlockedCode: GuardrailBlockCode? = null
-        private set
-    var pendingBlockedReason: String? = null
-        private set
-    var pendingToggleAfterUnlock: Boolean? = null
-        private set
-    var isGraceCountdownActive: Boolean = false
-        private set
-    var autoOffSuppressedForDisconnect: Boolean = false
-        private set
-
-    private var lastConnectedPhase: AutomationPhase = AutomationPhase.ACTIVE
-    private val connectedProfilesByMac = mutableMapOf<String, MutableSet<Int>>()
-    val trafficTracker = TrafficStatsDeltaTracker()
-
-    fun connectedProfileCount(mac: String): Int {
-        val norm = BluetoothEventClassifier.normalizeMac(mac) ?: return 0
-        return connectedProfilesByMac[norm]?.size ?: 0
-    }
-
-    fun onBluetoothProfileConnected(
-        profile: VehicleProfile,
-        settings: GuardrailSettings,
-        batteryPercent: Int,
-        isCharging: Boolean,
-        currentHourOfDay: Int,
-        profileType: Int = BluetoothEventClassifier.PROFILE_NONE,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): ConnectOutcome {
-        val mac = BluetoothEventClassifier.normalizeMac(profile.macAddress) ?: return ConnectOutcome.Ignored
-        val normalizedProfile = profile.copy(macAddress = mac)
-
-        if (profileType == BluetoothProfile.HEADSET || profileType == BluetoothProfile.A2DP) {
-            connectedProfilesByMac.getOrPut(mac) { mutableSetOf() }.add(profileType)
-        }
-
-        if (!normalizedProfile.isEnabled) {
-            val activeNorm = BluetoothEventClassifier.normalizeMac(activeVehicle?.macAddress)
-            if (activeNorm == mac) {
-                val ended = snapshotAndClearActiveSession(
-                    reason = SessionEndReason.MANUAL_OFF,
-                    nowEpochMs = nowEpochMs,
-                    elapsedRealtimeMs = elapsedRealtimeMs,
-                    batteryPercent = batteryPercent,
-                    isCharging = isCharging,
-                    mobileTxBytes = mobileTxBytes,
-                    mobileRxBytes = mobileRxBytes
-                )
-                return ConnectOutcome.DisabledWhileActive(ended)
-            }
-            if (pendingBlockedVehicleMac == mac) {
-                clearBlockedState()
-                return ConnectOutcome.ClearedBlocked
-            }
-            return ConnectOutcome.IgnoredDisabled(normalizedProfile)
-        }
-
-        val currentActive = activeVehicle
-        val currentActiveMac = BluetoothEventClassifier.normalizeMac(currentActive?.macAddress)
-
-        if (currentActiveMac == mac) {
-            activeVehicle = normalizedProfile
-            if (isGraceCountdownActive) {
-                isGraceCountdownActive = false
-                autoOffSuppressedForDisconnect = false
-                return ConnectOutcome.ResumedFromGrace(
-                    vehicle = normalizedProfile,
-                    restoredPhase = computeRestoredPhase()
-                )
-            }
-            if (autoOffSuppressedForDisconnect) {
-                autoOffSuppressedForDisconnect = false
-                return ConnectOutcome.ResumedFromManualHold(
-                    vehicle = normalizedProfile,
-                    restoredPhase = computeRestoredPhase()
-                )
-            }
-            return ConnectOutcome.AlreadyActive(normalizedProfile)
-        }
-
-        val evaluation = GuardrailEvaluator.evaluate(
-            vehicle = normalizedProfile,
-            settings = settings,
-            batteryPercent = batteryPercent,
-            isCharging = isCharging,
-            currentHourOfDay = currentHourOfDay
-        )
-
-        if (currentActive != null) {
-            val ended = snapshotAndClearActiveSession(
-                reason = SessionEndReason.DISCONNECTED,
-                nowEpochMs = nowEpochMs,
-                elapsedRealtimeMs = elapsedRealtimeMs,
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
-                mobileTxBytes = mobileTxBytes,
-                mobileRxBytes = mobileRxBytes
-            )
-            val hadHotspotActiveOrFallback = ended != null && !ended.wasWaitingForUnlockOn
-            return when (evaluation) {
-                is GuardrailEvaluation.Blocked -> {
-                    pendingBlockedVehicleMac = mac
-                    pendingBlockedCode = evaluation.code
-                    pendingBlockedReason = evaluation.reason
-                    ConnectOutcome.SwitchedToBlockedVehicle(
-                        previousEnded = ended,
-                        triggerHotspotOffPrevious = hadHotspotActiveOrFallback,
-                        newVehicle = normalizedProfile,
-                        evaluation = evaluation
-                    )
-                }
-                is GuardrailEvaluation.Allowed -> {
-                    clearBlockedState()
-                    pendingToggleAfterUnlock = null
-                    startSessionInternal(
-                        profile = normalizedProfile,
-                        nowEpochMs = nowEpochMs,
-                        elapsedRealtimeMs = elapsedRealtimeMs,
-                        batteryPercent = batteryPercent,
-                        isCharging = isCharging,
-                        mobileTxBytes = mobileTxBytes,
-                        mobileRxBytes = mobileRxBytes
-                    )
-                    ConnectOutcome.SwitchedToAllowedVehicle(
-                        previousEnded = ended,
-                        triggerHotspotOffPrevious = false,
-                        newVehicle = normalizedProfile,
-                        evaluation = evaluation
-                    )
-                }
-            }
-        }
-
-        return when (evaluation) {
-            is GuardrailEvaluation.Blocked -> {
-                val isDuplicate = pendingBlockedVehicleMac == mac &&
-                    pendingBlockedCode == evaluation.code &&
-                    pendingBlockedReason == evaluation.reason
-                pendingBlockedVehicleMac = mac
-                pendingBlockedCode = evaluation.code
-                pendingBlockedReason = evaluation.reason
-                ConnectOutcome.Blocked(
-                    vehicle = normalizedProfile,
-                    evaluation = evaluation,
-                    isDuplicate = isDuplicate
-                )
-            }
-            is GuardrailEvaluation.Allowed -> {
-                clearBlockedState()
-                pendingToggleAfterUnlock = null
-                startSessionInternal(
-                    profile = normalizedProfile,
-                    nowEpochMs = nowEpochMs,
-                    elapsedRealtimeMs = elapsedRealtimeMs,
-                    batteryPercent = batteryPercent,
-                    isCharging = isCharging,
-                    mobileTxBytes = mobileTxBytes,
-                    mobileRxBytes = mobileRxBytes
-                )
-                ConnectOutcome.StartNewSession(
-                    vehicle = normalizedProfile,
-                    evaluation = evaluation
-                )
-            }
-        }
-    }
-
-    fun applyHotspotToggleOnResult(
-        targetMac: String,
-        result: ToggleResult,
-        hotspotInterfaceActive: Boolean
-    ): ToggleOnOutcome {
-        val normTarget = BluetoothEventClassifier.normalizeMac(targetMac) ?: return ToggleOnOutcome.StaleSession
-        val activeNorm = BluetoothEventClassifier.normalizeMac(activeVehicle?.macAddress)
-        if (activeNorm != normTarget) return ToggleOnOutcome.StaleSession
-
-        return when (result) {
-            is ToggleResult.AlreadyInDesiredState -> {
-                if (result.isOn || hotspotInterfaceActive) {
-                    pendingToggleAfterUnlock = null
-                    sessionHotspotAutoToggled = true
-                    lastConnectedPhase = AutomationPhase.ACTIVE
-                    ToggleOnOutcome.Active
-                } else {
-                    pendingToggleAfterUnlock = null
-                    sessionHotspotAutoToggled = false
-                    lastConnectedPhase = AutomationPhase.FALLBACK_REQUIRED
-                    ToggleOnOutcome.FallbackRequired("Hotspot remained off")
-                }
-            }
-            is ToggleResult.Toggled -> {
-                if (result.nowOn) {
-                    pendingToggleAfterUnlock = null
-                    sessionHotspotAutoToggled = true
-                    lastConnectedPhase = AutomationPhase.ACTIVE
-                    ToggleOnOutcome.Active
-                } else {
-                    pendingToggleAfterUnlock = null
-                    sessionHotspotAutoToggled = false
-                    lastConnectedPhase = AutomationPhase.FALLBACK_REQUIRED
-                    ToggleOnOutcome.FallbackRequired("Hotspot did not turn ON — tap to open Hotspot settings")
-                }
-            }
-            is ToggleResult.WaitingForUnlock -> {
-                pendingToggleAfterUnlock = true
-                sessionHotspotAutoToggled = false
-                lastConnectedPhase = AutomationPhase.WAITING_FOR_UNLOCK
-                ToggleOnOutcome.WaitingForUnlock(result.reason)
-            }
-            is ToggleResult.FallbackRequired -> {
-                pendingToggleAfterUnlock = null
-                sessionHotspotAutoToggled = false
-                lastConnectedPhase = AutomationPhase.FALLBACK_REQUIRED
-                ToggleOnOutcome.FallbackRequired(result.reason)
-            }
-        }
-    }
-
-    fun onBluetoothProfileDisconnected(
-        mac: String,
-        profileType: Int = BluetoothEventClassifier.PROFILE_NONE,
-        settings: GuardrailSettings,
-        stillHasAudioProfileActiveFromProxy: Boolean = false,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        batteryPercent: Int = 100,
-        isCharging: Boolean = false,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): DisconnectOutcome {
-        val normMac = BluetoothEventClassifier.normalizeMac(mac) ?: return DisconnectOutcome.Ignore
-
-        if (profileType == BluetoothProfile.HEADSET || profileType == BluetoothProfile.A2DP) {
-            val profiles = connectedProfilesByMac[normMac]
-            if (profiles != null) {
-                profiles.remove(profileType)
-                if (profiles.isNotEmpty()) {
-                    return DisconnectOutcome.IgnoreOtherProfileStillActive
-                }
-                connectedProfilesByMac.remove(normMac)
-            }
-        } else if (profileType == BluetoothEventClassifier.PROFILE_ACL) {
-            if (stillHasAudioProfileActiveFromProxy) {
-                return DisconnectOutcome.IgnoreOtherProfileStillActive
-            }
-            connectedProfilesByMac.remove(normMac)
-        } else {
-            connectedProfilesByMac.remove(normMac)
-        }
-
-        if (pendingBlockedVehicleMac == normMac) {
-            clearBlockedState()
-            return DisconnectOutcome.ClearedBlockedVehicle(normMac)
-        }
-
-        val current = activeVehicle ?: return DisconnectOutcome.Ignore
-        if (BluetoothEventClassifier.normalizeMac(current.macAddress) != normMac) {
-            return DisconnectOutcome.Ignore
-        }
-
-        if (isGraceCountdownActive || autoOffSuppressedForDisconnect) {
-            return DisconnectOutcome.Ignore
-        }
-
-        if (pendingToggleAfterUnlock == true) {
-            pendingToggleAfterUnlock = null
-            val ended = snapshotAndClearActiveSession(
-                reason = SessionEndReason.DISCONNECTED,
-                nowEpochMs = nowEpochMs,
-                elapsedRealtimeMs = elapsedRealtimeMs,
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
-                mobileTxBytes = mobileTxBytes,
-                mobileRxBytes = mobileRxBytes
-            )
-            return DisconnectOutcome.CancelledPendingUnlockAndEnded(ended)
-        }
-
-        if (!settings.autoDisableOnDisconnect) {
-            val ended = snapshotAndClearActiveSession(
-                reason = SessionEndReason.DISCONNECTED,
-                nowEpochMs = nowEpochMs,
-                elapsedRealtimeMs = elapsedRealtimeMs,
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
-                mobileTxBytes = mobileTxBytes,
-                mobileRxBytes = mobileRxBytes
-            )
-            return DisconnectOutcome.FinishImmediately(ended = ended, triggerHotspotOff = false)
-        }
-
-        val graceSeconds = current.gracePeriodSeconds.coerceIn(0, 120)
-        if (graceSeconds == 0) {
-            val ended = snapshotAndClearActiveSession(
-                reason = SessionEndReason.AUTO_OFF_GRACE,
-                nowEpochMs = nowEpochMs,
-                elapsedRealtimeMs = elapsedRealtimeMs,
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
-                mobileTxBytes = mobileTxBytes,
-                mobileRxBytes = mobileRxBytes
-            )
-            return DisconnectOutcome.FinishImmediately(ended = ended, triggerHotspotOff = true)
-        }
-
-        isGraceCountdownActive = true
-        return DisconnectOutcome.StartGraceCountdown(current, graceSeconds)
-    }
-
-    fun onGraceCountdownExpired(
-        targetMac: String,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        batteryPercent: Int = 100,
-        isCharging: Boolean = false,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): EndedSessionInfo? {
-        val normTarget = BluetoothEventClassifier.normalizeMac(targetMac) ?: return null
-        if (!isGraceCountdownActive) return null
-        if (BluetoothEventClassifier.normalizeMac(activeVehicle?.macAddress) != normTarget) return null
-        return snapshotAndClearActiveSession(
-            reason = SessionEndReason.AUTO_OFF_GRACE,
-            nowEpochMs = nowEpochMs,
-            elapsedRealtimeMs = elapsedRealtimeMs,
-            batteryPercent = batteryPercent,
-            isCharging = isCharging,
-            mobileTxBytes = mobileTxBytes,
-            mobileRxBytes = mobileRxBytes
-        )
-    }
-
-    fun onCancelGraceByUser(): CancelGraceOutcome {
-        val current = activeVehicle ?: return CancelGraceOutcome.NotInGrace
-        if (!isGraceCountdownActive) return CancelGraceOutcome.NotInGrace
-        isGraceCountdownActive = false
-        autoOffSuppressedForDisconnect = true
-        return CancelGraceOutcome.Cancelled(
-            vehicle = current,
-            restoredPhase = computeRestoredPhase()
-        )
-    }
-
-    fun onDeviceUnlocked(
-        freshVehicle: VehicleProfile?,
-        settings: GuardrailSettings,
-        batteryPercent: Int,
-        isCharging: Boolean,
-        currentHourOfDay: Int,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): UnlockOutcome {
-        val pendingDesiredOn = pendingToggleAfterUnlock ?: return UnlockOutcome.NothingPending
-        if (pendingDesiredOn) {
-            val current = activeVehicle
-            if (current == null || isGraceCountdownActive) {
-                pendingToggleAfterUnlock = null
-                return UnlockOutcome.CancelledDisconnected
-            }
-            pendingToggleAfterUnlock = null
-
-            if (!settings.monitoringEnabled || freshVehicle == null || !freshVehicle.isEnabled) {
-                val ended = snapshotAndClearActiveSession(
-                    reason = SessionEndReason.SERVICE_STOPPED,
-                    nowEpochMs = nowEpochMs,
-                    elapsedRealtimeMs = elapsedRealtimeMs,
-                    batteryPercent = batteryPercent,
-                    isCharging = isCharging,
-                    mobileTxBytes = mobileTxBytes,
-                    mobileRxBytes = mobileRxBytes
-                )
-                return UnlockOutcome.CancelledDisabled(ended)
-            }
-
-            val normFresh = freshVehicle.copy(
-                macAddress = BluetoothEventClassifier.normalizeMac(freshVehicle.macAddress) ?: current.macAddress
-            )
-            activeVehicle = normFresh
-
-            val evaluation = GuardrailEvaluator.evaluate(
-                vehicle = normFresh,
-                settings = settings,
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
-                currentHourOfDay = currentHourOfDay
-            )
-            return when (evaluation) {
-                is GuardrailEvaluation.Blocked -> {
-                    activeVehicle = null
-                    sessionStartEpochMs = 0L
-                    sessionStartElapsedMs = 0L
-                    sessionHotspotAutoToggled = false
-                    sessionWasCharging = false
-                    pendingBlockedVehicleMac = normFresh.macAddress
-                    pendingBlockedCode = evaluation.code
-                    pendingBlockedReason = evaluation.reason
-                    UnlockOutcome.BlockedByGuardrail(normFresh, evaluation)
-                }
-                is GuardrailEvaluation.Allowed -> {
-                    UnlockOutcome.ProceedEnableHotspot(normFresh, evaluation)
-                }
-            }
-        } else {
-            if (activeVehicle != null) {
-                pendingToggleAfterUnlock = null
-                return UnlockOutcome.CancelledReconnected
-            }
-            pendingToggleAfterUnlock = null
-            return UnlockOutcome.ProceedDisableHotspot
-        }
-    }
-
-    fun onPostUnlockToggleResult(targetMac: String, result: ToggleResult): ToggleOnOutcome {
-        return applyHotspotToggleOnResult(
-            targetMac = targetMac,
-            result = result,
-            hotspotInterfaceActive = false
-        )
-    }
-
-    fun onPostDisconnectUnlockOffResult(result: ToggleResult) {
-        if (result is ToggleResult.WaitingForUnlock && activeVehicle == null) {
-            pendingToggleAfterUnlock = false
-        } else {
-            pendingToggleAfterUnlock = null
-        }
-    }
-
-    fun onBatteryUpdate(
-        settings: GuardrailSettings,
-        batteryPercent: Int,
-        isCharging: Boolean,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): BatteryUpdateOutcome {
-        if (activeVehicle != null && isCharging) {
-            sessionWasCharging = true
-        }
-
-        val blockedMac = pendingBlockedVehicleMac
-        if (blockedMac != null && activeVehicle == null) {
-            val shouldReevaluate = when (pendingBlockedCode) {
-                GuardrailBlockCode.REQUIRE_CHARGING -> isCharging
-                GuardrailBlockCode.LOW_BATTERY -> isCharging || batteryPercent >= 0
-                GuardrailBlockCode.QUIET_HOURS -> true
-                GuardrailBlockCode.VEHICLE_DISABLED, null -> false
-            }
-            if (shouldReevaluate) {
-                return BatteryUpdateOutcome.ReevaluateBlockedVehicle(blockedMac)
-            }
-            return BatteryUpdateOutcome.TelemetryOnly
-        }
-
-        val active = activeVehicle ?: return BatteryUpdateOutcome.TelemetryOnly
-        if (!isCharging && settings.pauseHotspotOnMidDriveLowBattery) {
-            val effectiveFloor = active.customBatteryFloorPercent?.coerceIn(10, 50)
-                ?: settings.globalBatteryFloorPercent.coerceIn(10, 50)
-            if (batteryPercent in 0 until effectiveFloor) {
-                val wasInGrace = isGraceCountdownActive
-                val wasManualHold = autoOffSuppressedForDisconnect
-                val ended = snapshotAndClearActiveSession(
-                    reason = SessionEndReason.BATTERY_GUARDRAIL,
-                    nowEpochMs = nowEpochMs,
-                    elapsedRealtimeMs = elapsedRealtimeMs,
-                    batteryPercent = batteryPercent,
-                    isCharging = isCharging,
-                    mobileTxBytes = mobileTxBytes,
-                    mobileRxBytes = mobileRxBytes
-                )
-                val waitForCharger = !wasInGrace && !wasManualHold
-                if (waitForCharger) {
-                    val activeMac = BluetoothEventClassifier.normalizeMac(active.macAddress)
-                    pendingBlockedVehicleMac = activeMac
-                    pendingBlockedCode = GuardrailBlockCode.LOW_BATTERY
-                    pendingBlockedReason = "Battery at $batteryPercent% (below $effectiveFloor% floor)"
-                }
-                return BatteryUpdateOutcome.MidDriveLowBatteryShutoff(
-                    endedSession = ended,
-                    vehicle = active,
-                    floorPercent = effectiveFloor,
-                    waitForChargerToResume = waitForCharger
-                )
-            }
-        }
-        return BatteryUpdateOutcome.TelemetryOnly
-    }
-
-    fun onVehiclesCatalogChanged(
-        vehicles: List<VehicleProfile>,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        batteryPercent: Int = 100,
-        isCharging: Boolean = false,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): ConnectOutcome {
-        val byMac = vehicles.mapNotNull { profile ->
-            val norm = BluetoothEventClassifier.normalizeMac(profile.macAddress) ?: return@mapNotNull null
-            norm to profile.copy(macAddress = norm)
-        }.toMap()
-
-        val blockedMac = pendingBlockedVehicleMac
-        if (blockedMac != null) {
-            val match = byMac[blockedMac]
-            if (match == null || !match.isEnabled) {
-                clearBlockedState()
-                return ConnectOutcome.ClearedBlocked
-            }
-        }
-
-        val active = activeVehicle ?: return ConnectOutcome.Ignored
-        val activeNorm = BluetoothEventClassifier.normalizeMac(active.macAddress) ?: return ConnectOutcome.Ignored
-        val updated = byMac[activeNorm]
-        if (updated == null || !updated.isEnabled) {
-            val ended = snapshotAndClearActiveSession(
-                reason = if (updated == null) SessionEndReason.DISCONNECTED else SessionEndReason.MANUAL_OFF,
-                nowEpochMs = nowEpochMs,
-                elapsedRealtimeMs = elapsedRealtimeMs,
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
-                mobileTxBytes = mobileTxBytes,
-                mobileRxBytes = mobileRxBytes
-            )
-            return ConnectOutcome.DisabledWhileActive(ended)
-        }
-        activeVehicle = updated
-        return ConnectOutcome.AlreadyActive(updated)
-    }
-
-    fun queueUnlockAutoOff() {
-        pendingToggleAfterUnlock = false
-    }
-
-    fun clearBlockedState() {
-        pendingBlockedVehicleMac = null
-        pendingBlockedCode = null
-        pendingBlockedReason = null
-    }
-
-    fun snapshotAndClearActiveSession(
-        reason: SessionEndReason,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        elapsedRealtimeMs: Long = nowEpochMs,
-        batteryPercent: Int = 100,
-        isCharging: Boolean = false,
-        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
-        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
-    ): EndedSessionInfo? {
-        val vehicle = activeVehicle
-        val startEpoch = sessionStartEpochMs
-        val startElapsed = sessionStartElapsedMs
-        val startBattery = sessionStartBattery
-        val wasCharging = sessionWasCharging || isCharging
-        val autoToggled = sessionHotspotAutoToggled
-        val wasWaitingForUnlockOn = pendingToggleAfterUnlock == true
-
-        activeVehicle = null
-        sessionStartEpochMs = 0L
-        sessionStartElapsedMs = 0L
-        sessionStartBattery = 100
-        sessionWasCharging = false
-        sessionHotspotAutoToggled = false
-        isGraceCountdownActive = false
-        autoOffSuppressedForDisconnect = false
-        lastConnectedPhase = AutomationPhase.ACTIVE
-        if (wasWaitingForUnlockOn) {
-            pendingToggleAfterUnlock = null
-        }
-
-        if (vehicle == null || startEpoch <= 0L) {
-            return null
-        }
-
-        val bytesDelta = trafficTracker.sample(mobileTxBytes, mobileRxBytes).coerceAtLeast(0L)
-        val rawDurationSec = if (startElapsed > 0L && elapsedRealtimeMs >= startElapsed) {
-            (elapsedRealtimeMs - startElapsed) / 1000L
-        } else {
-            (nowEpochMs - startEpoch) / 1000L
-        }
-        val durationSec = rawDurationSec.coerceAtLeast(1L)
-        val safeEndedAt = maxOf(nowEpochMs, startEpoch)
-        val safeStartBattery = when {
-            startBattery in 0..100 -> startBattery
-            batteryPercent in 0..100 -> batteryPercent
-            else -> -1
-        }
-        val safeEndBattery = if (batteryPercent in 0..100) batteryPercent else safeStartBattery
-
-        val session = DriveSession(
-            vehicleMac = vehicle.macAddress,
-            vehicleName = vehicle.displayName,
-            startedAt = startEpoch,
-            endedAt = safeEndedAt,
-            durationSeconds = durationSec,
-            mobileBytesDelta = bytesDelta,
-            startBatteryPercent = safeStartBattery,
-            endBatteryPercent = safeEndBattery,
-            wasCharging = wasCharging,
-            hotspotAutoToggled = autoToggled,
-            endReason = reason.name
-        )
-        return EndedSessionInfo(session = session, wasWaitingForUnlockOn = wasWaitingForUnlockOn)
-    }
-
-    private fun startSessionInternal(
-        profile: VehicleProfile,
-        nowEpochMs: Long,
-        elapsedRealtimeMs: Long,
-        batteryPercent: Int,
-        isCharging: Boolean,
-        mobileTxBytes: Long,
-        mobileRxBytes: Long
-    ) {
-        activeVehicle = profile
-        sessionStartEpochMs = nowEpochMs
-        sessionStartElapsedMs = elapsedRealtimeMs
-        sessionStartBattery = if (batteryPercent in 0..100) batteryPercent else -1
-        sessionWasCharging = isCharging
-        sessionHotspotAutoToggled = false
-        isGraceCountdownActive = false
-        autoOffSuppressedForDisconnect = false
-        lastConnectedPhase = AutomationPhase.TOGGLING_ON
-        trafficTracker.reset(mobileTxBytes, mobileRxBytes)
-    }
-
-    private fun computeRestoredPhase(): AutomationPhase {
-        return when {
-            pendingToggleAfterUnlock == true -> AutomationPhase.WAITING_FOR_UNLOCK
-            sessionHotspotAutoToggled -> AutomationPhase.ACTIVE
-            lastConnectedPhase == AutomationPhase.FALLBACK_REQUIRED -> AutomationPhase.FALLBACK_REQUIRED
-            else -> AutomationPhase.ACTIVE
-        }
-    }
-}
-
 class VehicleMonitorForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateMutex = Mutex()
     private val engine = VehicleMonitorStateEngine()
 
@@ -866,18 +68,31 @@ class VehicleMonitorForegroundService : Service() {
     @Volatile
     private var isServiceDestroyed = false
 
+    private data class PendingHotspotOnRequest(
+        val profile: VehicleProfile,
+        val expectedGeneration: Long,
+        val overrideNote: String?,
+        val batteryPercent: Int,
+        val reason: String
+    )
+
+    private data class PendingHotspotOffRequest(
+        val vehicleName: String,
+        val reason: SessionEndReason
+    )
+
     private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                    val device = extractBluetoothDevice(intent) ?: return
+                    val device = PixelSystemProbes.extractBluetoothDevice(intent) ?: return
                     val mac = BluetoothEventClassifier.normalizeMac(device.address) ?: return
                     val profileCode = BluetoothEventClassifier.profileForAction(intent.action)
                     when (state) {
                         BluetoothProfile.STATE_CONNECTED -> {
-                            val name = safeName(device)
+                            val name = PixelSystemProbes.safeDeviceName(this@VehicleMonitorForegroundService, device)
                             serviceScope.launch {
                                 onBluetoothDeviceConnected(mac, name, profileCode)
                             }
@@ -890,25 +105,25 @@ class VehicleMonitorForegroundService : Service() {
                     }
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                    val device = extractBluetoothDevice(intent) ?: return
+                    val device = PixelSystemProbes.extractBluetoothDevice(intent) ?: return
                     val transport = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, -1)
                     } else {
                         -1
                     }
-                    val deviceType = safeDeviceType(device)
+                    val deviceType = PixelSystemProbes.safeDeviceType(this@VehicleMonitorForegroundService, device)
                     if (BluetoothEventClassifier.isLikelyBleLink(transport, deviceType)) return
                     scheduleAclProbe()
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                    val device = extractBluetoothDevice(intent) ?: return
+                    val device = PixelSystemProbes.extractBluetoothDevice(intent) ?: return
                     val mac = BluetoothEventClassifier.normalizeMac(device.address) ?: return
                     val transport = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, -1)
                     } else {
                         -1
                     }
-                    val deviceType = safeDeviceType(device)
+                    val deviceType = PixelSystemProbes.safeDeviceType(this@VehicleMonitorForegroundService, device)
                     if (BluetoothEventClassifier.isLikelyBleLink(transport, deviceType)) return
                     serviceScope.launch {
                         onBluetoothDeviceDisconnected(mac, BluetoothEventClassifier.PROFILE_ACL)
@@ -951,7 +166,19 @@ class VehicleMonitorForegroundService : Service() {
         }
 
         serviceScope.launch {
+            repository.settingsFlow.collect { settings ->
+                LiveAutomationBus.update { current ->
+                    current.copy(
+                        isMonitoringEnabled = settings.monitoringEnabled,
+                        qsTileVerified = current.qsTileVerified || settings.qsSelfTestVerified
+                    )
+                }
+            }
+        }
+
+        serviceScope.launch {
             repository.vehiclesFlow.collect { vehicles ->
+                var pendingOff: PendingHotspotOffRequest? = null
                 stateMutex.withLock {
                     val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
                     val outcome = engine.onVehiclesCatalogChanged(
@@ -961,13 +188,14 @@ class VehicleMonitorForegroundService : Service() {
                         batteryPercent = battery.percent,
                         isCharging = battery.isCharging,
                         mobileTxBytes = TrafficStats.getMobileTxBytes(),
-                        mobileRxBytes = TrafficStats.getMobileRxBytes()
+                        mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                        chargingSource = battery.sourceLabel
                     )
                     when (outcome) {
                         is ConnectOutcome.ClearedBlocked -> {
                             clearActionAlertNotification()
                             resetBusToIdle()
-                            updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                            updateIdleOngoingNotification()
                             AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                         }
                         is ConnectOutcome.DisabledWhileActive -> {
@@ -976,18 +204,28 @@ class VehicleMonitorForegroundService : Service() {
                             telemetryJob?.cancel()
                             telemetryJob = null
                             outcome.previousEnded?.let { ended ->
-                                persistSessionSafely(ended.session)
+                                if (ended.shouldPersist) {
+                                    persistSessionSafely(ended.session)
+                                }
                                 if (!ended.wasWaitingForUnlockOn) {
-                                    handlePostSessionHotspotOff(ended.session.vehicleName, SessionEndReason.MANUAL_OFF)
+                                    pendingOff = preparePostSessionHotspotOffLocked(
+                                        ended.session.vehicleName,
+                                        SessionEndReason.MANUAL_OFF
+                                    )
                                 }
                             }
                             clearActionAlertNotification()
-                            resetBusToIdle()
-                            updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
-                            AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                            if (pendingOff == null) {
+                                resetBusToIdle()
+                                updateIdleOngoingNotification()
+                                AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                            }
                         }
                         else -> Unit
                     }
+                }
+                pendingOff?.let { req ->
+                    executePostSessionHotspotOff(req)
                 }
             }
         }
@@ -998,7 +236,7 @@ class VehicleMonitorForegroundService : Service() {
             ACTION_STOP -> {
                 serviceScope.launch {
                     stateMutex.withLock {
-                        finishActiveSessionLocked(SessionEndReason.SERVICE_STOPPED, triggerHotspotOff = false)
+                        finishActiveSessionLocked(SessionEndReason.SERVICE_STOPPED)
                         engine.clearBlockedState()
                     }
                     runCatching { repository.preferences.setMonitoringEnabled(false) }
@@ -1009,16 +247,29 @@ class VehicleMonitorForegroundService : Service() {
             ACTION_CANCEL_GRACE -> {
                 serviceScope.launch {
                     stateMutex.withLock {
-                        cancelGraceCountdownLocked("Auto-off cancelled by driver")
+                        cancelGraceCountdownLocked("Keeping hotspot on")
                     }
                 }
                 return START_STICKY
             }
+            ACTION_OVERRIDE_GUARDRAIL -> {
+                if (!startInForegroundMode()) return START_NOT_STICKY
+                serviceScope.launch { handleOverrideGuardrail() }
+                return START_STICKY
+            }
             ACTION_MANUAL_END_SESSION -> {
                 serviceScope.launch {
+                    var pendingOff: PendingHotspotOffRequest? = null
                     stateMutex.withLock {
-                        finishActiveSessionLocked(SessionEndReason.MANUAL_OFF, triggerHotspotOff = true)
+                        val ended = finishActiveSessionLocked(SessionEndReason.MANUAL_OFF)
+                        if (ended != null && !ended.wasWaitingForUnlockOn) {
+                            pendingOff = preparePostSessionHotspotOffLocked(
+                                ended.session.vehicleName,
+                                SessionEndReason.MANUAL_OFF
+                            )
+                        }
                     }
+                    pendingOff?.let { executePostSessionHotspotOff(it) }
                 }
                 return START_STICKY
             }
@@ -1039,7 +290,10 @@ class VehicleMonitorForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_BT_EVENT_DISCONNECTED -> {
-                if (LiveAutomationBus.state.value.isMonitorRunning || engine.activeVehicle != null || engine.pendingBlockedVehicleMac != null) {
+                if (LiveAutomationBus.state.value.isMonitorRunning ||
+                    engine.activeVehicle != null ||
+                    engine.pendingBlockedVehicleMac != null
+                ) {
                     if (!startInForegroundMode()) return START_NOT_STICKY
                     val mac = BluetoothEventClassifier.normalizeMac(intent.getStringExtra(EXTRA_DEVICE_MAC))
                     val profile = intent.getIntExtra(EXTRA_BT_PROFILE, BluetoothEventClassifier.PROFILE_NONE)
@@ -1069,11 +323,11 @@ class VehicleMonitorForegroundService : Service() {
                 it.copy(
                     isMonitorRunning = false,
                     phase = AutomationPhase.PAUSED,
-                    lastOutcomeSummary = "Bluetooth permission required for background monitoring"
+                    lastOutcomeSummary = "Bluetooth permission required for hands-free detection"
                 )
             }
             LiveAutomationBus.appendTrace(
-                "Cannot start connectedDevice service without Bluetooth permission",
+                "Cannot start car monitor without Bluetooth permission",
                 isError = true
             )
             AutoSpotTileService.requestRefresh(this)
@@ -1083,40 +337,69 @@ class VehicleMonitorForegroundService : Service() {
 
         val battery = PixelSystemProbes.readBatteryTelemetry(this)
         val hotspotActive = PixelSystemProbes.isHotspotInterfaceActive()
+        if (hotspotActive) {
+            HotspotAccessibilityService.hasObservedSoftApInterface = true
+        }
         val active = engine.activeVehicle
         val currentBus = LiveAutomationBus.state.value
-        val (notifTitle, notifBody, showCancelGrace, showEndSession) = when {
+        val isIdle = active == null && engine.pendingBlockedVehicleMac == null
+
+        val notification = when {
             active != null && engine.isGraceCountdownActive -> {
                 val rem = currentBus.graceRemainingSeconds ?: active.gracePeriodSeconds
-                Quad("${active.displayName} Disconnected", "Turning Hotspot OFF in ${rem}s…", true, false)
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "${active.displayName} Disconnected",
+                    body = "Turning Hotspot off in ${rem}s…",
+                    includeCancelGrace = true
+                )
             }
             active != null && engine.pendingToggleAfterUnlock == true -> {
-                Quad("${active.displayName} Connected", "Unlock Pixel to start hotspot automatically", false, false)
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "${active.displayName} Connected",
+                    body = "Unlock phone to start hotspot automatically"
+                )
             }
             active != null && currentBus.phase == AutomationPhase.FALLBACK_REQUIRED -> {
-                Quad("${active.displayName} Connected", "Tap to open Pixel Hotspot settings", false, false)
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "${active.displayName} Connected",
+                    body = "Tap Hotspot Settings to turn on manually"
+                )
             }
             active != null && currentBus.phase == AutomationPhase.TOGGLING_ON -> {
-                Quad("Connecting ${active.displayName}…", "Enabling Pixel Wi-Fi Hotspot automatically", false, false)
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "Connecting ${active.displayName}…",
+                    body = "Starting phone Wi-Fi Hotspot"
+                )
             }
             active != null -> {
-                Quad("${active.displayName} • Hotspot ON", "Live session active • ${formatBatteryLabel(battery.percent)}", false, engine.autoOffSuppressedForDisconnect)
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "Connected to ${active.displayName}",
+                    body = "Hotspot active • ${formatBatteryLabel(battery.percent)}",
+                    includeEndSession = engine.autoOffSuppressedForDisconnect
+                )
             }
             engine.pendingBlockedVehicleMac != null -> {
-                val name = currentBus.connectedVehicleName ?: "Vehicle"
-                Quad("$name Connected (Paused)", engine.pendingBlockedReason ?: "Guardrail paused", false, false)
+                val name = currentBus.connectedVehicleName ?: "Car"
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "$name Connected (Paused)",
+                    body = engine.pendingBlockedReason ?: "Paused by battery rules",
+                    includeOverrideGuardrail = true
+                )
             }
             else -> {
-                Quad("AutoSpot Ready", "Waiting for your vehicle to connect", false, false)
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR_IDLE,
+                    title = "AutoSpot Ready",
+                    body = "Waiting for your car"
+                )
             }
         }
-
-        val notification = buildOngoingNotification(
-            title = notifTitle,
-            body = notifBody,
-            includeCancelGrace = showCancelGrace,
-            includeEndSession = showEndSession
-        )
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1133,14 +416,14 @@ class VehicleMonitorForegroundService : Service() {
             val reason = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 e is ForegroundServiceStartNotAllowedException
             ) {
-                "OS blocked foreground service start: ${e.message}"
+                "Background start deferred until car connects"
             } else {
-                "Foreground service start failed: ${e.message}"
+                "Background start error: ${e.message}"
             }
             LiveAutomationBus.update {
                 it.copy(
                     isMonitorRunning = false,
-                    phase = AutomationPhase.PAUSED,
+                    phase = if (it.isMonitoringEnabled) AutomationPhase.IDLE else AutomationPhase.PAUSED,
                     lastOutcomeSummary = reason
                 )
             }
@@ -1152,7 +435,7 @@ class VehicleMonitorForegroundService : Service() {
 
         LiveAutomationBus.update {
             val preservedPhase = when {
-                active != null || engine.pendingBlockedVehicleMac != null -> it.phase
+                !isIdle -> it.phase
                 else -> AutomationPhase.IDLE
             }
             it.copy(
@@ -1239,10 +522,14 @@ class VehicleMonitorForegroundService : Service() {
                     return
                 }
                 if (profile == BluetoothProfile.HEADSET) {
-                    headsetProxy?.let { old -> if (old !== proxy) runCatching { adapter.closeProfileProxy(BluetoothProfile.HEADSET, old) } }
+                    headsetProxy?.let { old ->
+                        if (old !== proxy) runCatching { adapter.closeProfileProxy(BluetoothProfile.HEADSET, old) }
+                    }
                     headsetProxy = proxy
                 } else if (profile == BluetoothProfile.A2DP) {
-                    a2dpProxy?.let { old -> if (old !== proxy) runCatching { adapter.closeProfileProxy(BluetoothProfile.A2DP, old) } }
+                    a2dpProxy?.let { old ->
+                        if (old !== proxy) runCatching { adapter.closeProfileProxy(BluetoothProfile.A2DP, old) }
+                    }
                     a2dpProxy = proxy
                 }
                 if (probeOnConnect) {
@@ -1263,7 +550,7 @@ class VehicleMonitorForegroundService : Service() {
             val connected = proxy.connectedDevices.orEmpty()
             connected.forEach { device ->
                 val mac = BluetoothEventClassifier.normalizeMac(device.address) ?: return@forEach
-                val name = safeName(device)
+                val name = PixelSystemProbes.safeDeviceName(this, device)
                 serviceScope.launch {
                     onBluetoothDeviceConnected(mac, name, profile)
                 }
@@ -1307,6 +594,9 @@ class VehicleMonitorForegroundService : Service() {
         deviceName: String?,
         profileType: Int = BluetoothEventClassifier.PROFILE_NONE
     ) {
+        var pendingOn: PendingHotspotOnRequest? = null
+        var pendingOff: PendingHotspotOffRequest? = null
+
         stateMutex.withLock {
             val profile = findVehicleByMacCaseInsensitive(mac) ?: return@withLock
             val settings = repository.preferences.getSettingsOnce()
@@ -1324,18 +614,19 @@ class VehicleMonitorForegroundService : Service() {
                 nowEpochMs = System.currentTimeMillis(),
                 elapsedRealtimeMs = SystemClock.elapsedRealtime(),
                 mobileTxBytes = TrafficStats.getMobileTxBytes(),
-                mobileRxBytes = TrafficStats.getMobileRxBytes()
+                mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                chargingSource = battery.sourceLabel
             )
 
             when (outcome) {
                 is ConnectOutcome.Ignored, is ConnectOutcome.AlreadyActive -> Unit
                 is ConnectOutcome.IgnoredDisabled -> {
-                    LiveAutomationBus.appendTrace("Ignored ${outcome.vehicle.displayName} (automation paused)")
+                    LiveAutomationBus.appendTrace("Ignored ${outcome.vehicle.displayName} (paused)")
                 }
                 is ConnectOutcome.ClearedBlocked -> {
                     clearActionAlertNotification()
                     resetBusToIdle()
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                    updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
                 is ConnectOutcome.DisabledWhileActive -> {
@@ -1344,20 +635,27 @@ class VehicleMonitorForegroundService : Service() {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     outcome.previousEnded?.let { ended ->
-                        persistSessionSafely(ended.session)
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
                         if (!ended.wasWaitingForUnlockOn) {
-                            handlePostSessionHotspotOff(ended.session.vehicleName, SessionEndReason.MANUAL_OFF)
+                            pendingOff = preparePostSessionHotspotOffLocked(
+                                ended.session.vehicleName,
+                                SessionEndReason.MANUAL_OFF
+                            )
                         }
                     }
                     clearActionAlertNotification()
-                    resetBusToIdle()
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
-                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    if (pendingOff == null) {
+                        resetBusToIdle()
+                        updateIdleOngoingNotification()
+                        AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    }
                 }
                 is ConnectOutcome.ResumedFromGrace -> {
                     graceJob?.cancel()
                     graceJob = null
-                    val msg = "Reconnected to ${outcome.vehicle.displayName} during grace period"
+                    val msg = "Reconnected to ${outcome.vehicle.displayName} during grace timer"
                     LiveAutomationBus.appendTrace(msg)
                     LiveAutomationBus.update {
                         it.copy(
@@ -1369,7 +667,8 @@ class VehicleMonitorForegroundService : Service() {
                         )
                     }
                     updateOngoingNotification(
-                        title = "${outcome.vehicle.displayName} • Hotspot ON",
+                        channelId = CHANNEL_MONITOR,
+                        title = "Connected to ${outcome.vehicle.displayName}",
                         body = "Session resumed • ${formatBatteryLabel(battery.percent)}"
                     )
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
@@ -1385,8 +684,9 @@ class VehicleMonitorForegroundService : Service() {
                         )
                     }
                     updateOngoingNotification(
-                        title = "${outcome.vehicle.displayName} • Hotspot ON",
-                        body = "Live session active • ${formatBatteryLabel(battery.percent)}"
+                        channelId = CHANNEL_MONITOR,
+                        title = "Connected to ${outcome.vehicle.displayName}",
+                        body = "Hotspot active • ${formatBatteryLabel(battery.percent)}"
                     )
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
@@ -1399,9 +699,14 @@ class VehicleMonitorForegroundService : Service() {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     outcome.previousEnded?.let { ended ->
-                        persistSessionSafely(ended.session)
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
                         if (outcome.triggerHotspotOffPrevious && !ended.wasWaitingForUnlockOn) {
-                            handlePostSessionHotspotOff(ended.session.vehicleName, SessionEndReason.DISCONNECTED)
+                            pendingOff = PendingHotspotOffRequest(
+                                ended.session.vehicleName,
+                                SessionEndReason.DISCONNECTED
+                            )
                         }
                     }
                     LiveAutomationBus.appendTrace("Switched to ${outcome.newVehicle.displayName}")
@@ -1413,10 +718,12 @@ class VehicleMonitorForegroundService : Service() {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     outcome.previousEnded?.let { ended ->
-                        persistSessionSafely(ended.session)
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
                     }
                     LiveAutomationBus.appendTrace("Switched active session to ${outcome.newVehicle.displayName}")
-                    activateAllowedSessionLocked(
+                    pendingOn = prepareAllowedSessionLocked(
                         profile = outcome.newVehicle,
                         evaluation = outcome.evaluation,
                         battery = battery,
@@ -1424,7 +731,7 @@ class VehicleMonitorForegroundService : Service() {
                     )
                 }
                 is ConnectOutcome.StartNewSession -> {
-                    activateAllowedSessionLocked(
+                    pendingOn = prepareAllowedSessionLocked(
                         profile = outcome.vehicle,
                         evaluation = outcome.evaluation,
                         battery = battery,
@@ -1433,12 +740,59 @@ class VehicleMonitorForegroundService : Service() {
                 }
             }
         }
+
+        // Execute Accessibility UI toggles strictly OUTSIDE stateMutex so incoming disconnects/cancels never block
+        pendingOff?.let { req ->
+            val result = HotspotAccessibilityService.requestHotspotToggle(
+                desiredOn = false,
+                reason = "${req.vehicleName} ${req.reason.label}"
+            )
+            stateMutex.withLock {
+                if (engine.activeVehicle == null && engine.pendingBlockedVehicleMac == null) {
+                    applyPostSessionHotspotOffResultLocked(req, result, resetIdleUi = false)
+                }
+            }
+        }
+
+        pendingOn?.let { req ->
+            executePendingHotspotOnRequest(req)
+        }
+    }
+
+    private suspend fun handleOverrideGuardrail() {
+        var pendingOn: PendingHotspotOnRequest? = null
+        stateMutex.withLock {
+            val blockedMac = engine.pendingBlockedVehicleMac ?: return@withLock
+            val profile = findVehicleByMacCaseInsensitive(blockedMac) ?: return@withLock
+            val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
+            val outcome = engine.onManualOverrideBlockedVehicle(
+                profile = profile,
+                batteryPercent = battery.percent,
+                isCharging = battery.isCharging,
+                chargingSource = battery.sourceLabel,
+                nowEpochMs = System.currentTimeMillis(),
+                elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+                mobileTxBytes = TrafficStats.getMobileTxBytes(),
+                mobileRxBytes = TrafficStats.getMobileRxBytes()
+            )
+            if (outcome is ConnectOutcome.StartNewSession) {
+                LiveAutomationBus.appendTrace("Turning on anyway for ${profile.displayName}")
+                pendingOn = prepareAllowedSessionLocked(
+                    profile = outcome.vehicle,
+                    evaluation = outcome.evaluation,
+                    battery = battery,
+                    deviceName = profile.displayName,
+                    overrideStatusNote = "Manual override active for this drive"
+                )
+            }
+        }
+        pendingOn?.let { executePendingHotspotOnRequest(it) }
     }
 
     private fun applyBlockedState(
         profile: VehicleProfile,
         evaluation: GuardrailEvaluation.Blocked,
-        battery: com.example.system.BatteryTelemetry,
+        battery: BatteryTelemetry,
         silentIfDuplicate: Boolean
     ) {
         LiveAutomationBus.update {
@@ -1458,36 +812,41 @@ class VehicleMonitorForegroundService : Service() {
             )
         }
         if (!silentIfDuplicate) {
-            LiveAutomationBus.appendTrace("Guardrail blocked ${profile.displayName}: ${evaluation.reason}")
+            LiveAutomationBus.appendTrace("Paused for ${profile.displayName}: ${evaluation.reason}")
             updateOngoingNotification(
+                channelId = CHANNEL_MONITOR,
                 title = "${profile.displayName} Connected (Paused)",
-                body = evaluation.reason
+                body = evaluation.reason,
+                includeOverrideGuardrail = true
             )
             if (evaluation.code == GuardrailBlockCode.LOW_BATTERY ||
                 evaluation.code == GuardrailBlockCode.REQUIRE_CHARGING
             ) {
-                postActionAlertNotification(
+                postQuietAlertNotification(
                     title = "Hotspot Paused for ${profile.displayName}",
-                    body = "${evaluation.reason}. Plug into car power to auto-enable or open settings.",
-                    includeTetherAction = true
+                    body = "${evaluation.reason}. Plug in to auto-enable, or tap Turn On Anyway.",
+                    includeTetherAction = true,
+                    includeOverrideAction = true
                 )
             }
             AutoSpotTileService.requestRefresh(this)
         }
     }
 
-    private suspend fun activateAllowedSessionLocked(
+    private fun prepareAllowedSessionLocked(
         profile: VehicleProfile,
         evaluation: GuardrailEvaluation.Allowed,
-        battery: com.example.system.BatteryTelemetry,
-        deviceName: String?
-    ) {
-        val overrideNote = if (evaluation.chargingOverrideApplied) {
+        battery: BatteryTelemetry,
+        deviceName: String?,
+        overrideStatusNote: String? = null
+    ): PendingHotspotOnRequest {
+        val overrideNote = overrideStatusNote ?: if (evaluation.chargingOverrideApplied) {
             "Charging override active (${battery.sourceLabel})"
         } else {
             null
         }
 
+        clearActionAlertNotification()
         LiveAutomationBus.update {
             it.copy(
                 phase = AutomationPhase.TOGGLING_ON,
@@ -1501,31 +860,59 @@ class VehicleMonitorForegroundService : Service() {
                 activeSessionStartMs = engine.sessionStartEpochMs,
                 sessionDurationSeconds = 0L,
                 sessionMobileBytesDelta = 0L,
+                sessionMobileRxBytesDelta = 0L,
+                sessionMobileTxBytesDelta = 0L,
                 graceRemainingSeconds = null,
                 graceTotalSeconds = 0,
                 autoOffCancelledForSession = false
             )
         }
         updateOngoingNotification(
+            channelId = CHANNEL_MONITOR,
             title = "Connecting ${profile.displayName}…",
-            body = "Enabling Pixel Wi-Fi Hotspot automatically"
+            body = "Starting phone Wi-Fi Hotspot"
         )
         startTelemetryTicker()
 
-        val result = HotspotAccessibilityService.requestHotspotToggle(
-            desiredOn = true,
+        return PendingHotspotOnRequest(
+            profile = profile,
+            expectedGeneration = engine.sessionGeneration,
+            overrideNote = overrideNote,
+            batteryPercent = battery.percent,
             reason = "${deviceName ?: profile.displayName} connected"
         )
-        val ifaceActive = PixelSystemProbes.isHotspotInterfaceActive()
-        val outcome = engine.applyHotspotToggleOnResult(
-            targetMac = profile.macAddress,
-            result = result,
-            hotspotInterfaceActive = ifaceActive
-        )
-        applyToggleOutcomeToUi(profile, overrideNote, battery.percent, outcome)
     }
 
-    private fun applyToggleOutcomeToUi(
+    private suspend fun executePendingHotspotOnRequest(req: PendingHotspotOnRequest) {
+        val result = HotspotAccessibilityService.requestHotspotToggle(
+            desiredOn = true,
+            reason = req.reason
+        )
+        val ifaceActive = PixelSystemProbes.isHotspotInterfaceActive()
+        if (ifaceActive) {
+            HotspotAccessibilityService.hasObservedSoftApInterface = true
+        }
+        val latestBattery = PixelSystemProbes.readBatteryTelemetry(this)
+
+        stateMutex.withLock {
+            if (engine.sessionGeneration != req.expectedGeneration) return@withLock
+            val outcome = engine.applyHotspotToggleOnResult(
+                targetMac = req.profile.macAddress,
+                result = result,
+                hotspotInterfaceActive = ifaceActive,
+                elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+                mobileTxBytes = TrafficStats.getMobileTxBytes(),
+                mobileRxBytes = TrafficStats.getMobileRxBytes()
+            )
+            applyToggleOutcomeToUiLocked(req.profile, req.overrideNote, latestBattery.percent, outcome)
+        }
+
+        if (result is ToggleResult.Toggled && result.nowOn || result is ToggleResult.AlreadyInDesiredState && result.isOn) {
+            runCatching { repository.preferences.setQsSelfTestVerified(true) }
+        }
+    }
+
+    private fun applyToggleOutcomeToUiLocked(
         profile: VehicleProfile,
         overrideNote: String?,
         batteryPercent: Int,
@@ -1539,12 +926,14 @@ class VehicleMonitorForegroundService : Service() {
                     it.copy(
                         phase = AutomationPhase.ACTIVE,
                         isHotspotActive = true,
+                        qsTileVerified = true,
                         lastOutcomeSummary = "Hotspot enabled for ${profile.displayName}"
                     )
                 }
                 updateOngoingNotification(
-                    title = "${profile.displayName} • Hotspot ON",
-                    body = overrideNote ?: "Live session active • ${formatBatteryLabel(batteryPercent)}"
+                    channelId = CHANNEL_MONITOR,
+                    title = "Connected to ${profile.displayName}",
+                    body = overrideNote ?: "Hotspot active • ${formatBatteryLabel(batteryPercent)}"
                 )
             }
             is ToggleOnOutcome.WaitingForUnlock -> {
@@ -1555,12 +944,13 @@ class VehicleMonitorForegroundService : Service() {
                     )
                 }
                 updateOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
                     title = "${profile.displayName} Connected",
-                    body = "Unlock Pixel to start hotspot automatically"
+                    body = "Unlock phone to start hotspot automatically"
                 )
-                postActionAlertNotification(
+                postQuietAlertNotification(
                     title = "${profile.displayName} Connected",
-                    body = "Unlock your Pixel — hotspot will turn on automatically.",
+                    body = "Unlock your phone — hotspot will start automatically.",
                     includeTetherAction = true
                 )
             }
@@ -1573,10 +963,11 @@ class VehicleMonitorForegroundService : Service() {
                     )
                 }
                 updateOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
                     title = "${profile.displayName} Connected",
-                    body = "Tap to open Pixel Hotspot settings"
+                    body = "Tap Hotspot Settings to turn on"
                 )
-                postActionAlertNotification(
+                postQuietAlertNotification(
                     title = "${profile.displayName} Ready for Hotspot",
                     body = outcome.reason,
                     includeTetherAction = true
@@ -1590,13 +981,14 @@ class VehicleMonitorForegroundService : Service() {
         mac: String,
         profileType: Int = BluetoothEventClassifier.PROFILE_NONE
     ) {
+        var pendingOff: PendingHotspotOffRequest? = null
+
         stateMutex.withLock {
             val activeNorm = BluetoothEventClassifier.normalizeMac(engine.activeVehicle?.macAddress)
             if (activeNorm != null) {
                 findVehicleByMacCaseInsensitive(activeNorm)?.let { refreshed ->
-                    // Pick up any gracePeriodSeconds edits made during the drive
                     if (engine.activeVehicle?.gracePeriodSeconds != refreshed.gracePeriodSeconds) {
-                        engine.onVehiclesCatalogChanged(listOf(refreshed))
+                        engine.updateActiveVehicleProfile(refreshed)
                     }
                 }
             }
@@ -1619,7 +1011,8 @@ class VehicleMonitorForegroundService : Service() {
                 batteryPercent = battery.percent,
                 isCharging = battery.isCharging,
                 mobileTxBytes = TrafficStats.getMobileTxBytes(),
-                mobileRxBytes = TrafficStats.getMobileRxBytes()
+                mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                chargingSource = battery.sourceLabel
             )
 
             when (outcome) {
@@ -1627,17 +1020,21 @@ class VehicleMonitorForegroundService : Service() {
                 is DisconnectOutcome.ClearedBlockedVehicle -> {
                     clearActionAlertNotification()
                     resetBusToIdle()
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                    updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
                 is DisconnectOutcome.CancelledPendingUnlockAndEnded -> {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     clearActionAlertNotification()
-                    outcome.ended?.let { persistSessionSafely(it.session) }
-                    LiveAutomationBus.appendTrace("Vehicle disconnected before unlock — cancelled pending hotspot activation")
-                    resetBusToIdle(summary = "Cancelled pending unlock activation on disconnect")
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                    outcome.ended?.let { ended ->
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
+                    }
+                    LiveAutomationBus.appendTrace("Car disconnected before unlock — cancelled pending hotspot")
+                    resetBusToIdle(summary = "Cancelled pending hotspot on disconnect")
+                    updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
                 is DisconnectOutcome.FinishImmediately -> {
@@ -1646,20 +1043,30 @@ class VehicleMonitorForegroundService : Service() {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     outcome.ended?.let { ended ->
-                        persistSessionSafely(ended.session)
-                        if (outcome.triggerHotspotOff && !ended.wasWaitingForUnlockOn) {
-                            handlePostSessionHotspotOff(ended.session.vehicleName, SessionEndReason.AUTO_OFF_GRACE)
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
                         }
-                        resetBusToIdle(summary = "Ended session for ${ended.session.vehicleName}")
+                        if (outcome.triggerHotspotOff && !ended.wasWaitingForUnlockOn) {
+                            pendingOff = preparePostSessionHotspotOffLocked(
+                                ended.session.vehicleName,
+                                SessionEndReason.AUTO_OFF_GRACE
+                            )
+                        } else {
+                            resetBusToIdle(summary = "Drive ended for ${ended.session.vehicleName}")
+                        }
                     } ?: resetBusToIdle()
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
-                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    if (pendingOff == null) {
+                        updateIdleOngoingNotification()
+                        AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    }
                 }
                 is DisconnectOutcome.StartGraceCountdown -> {
                     startGraceCountdownLocked(outcome.vehicle, outcome.graceSeconds)
                 }
             }
         }
+
+        pendingOff?.let { executePostSessionHotspotOff(it) }
     }
 
     private fun startGraceCountdownLocked(vehicle: VehicleProfile, graceSeconds: Int) {
@@ -1667,7 +1074,7 @@ class VehicleMonitorForegroundService : Service() {
         val targetMac = vehicle.macAddress
         graceJob = serviceScope.launch {
             LiveAutomationBus.appendTrace(
-                "${vehicle.displayName} disconnected — starting ${graceSeconds}s grace countdown"
+                "${vehicle.displayName} disconnected — ${graceSeconds}s grace timer"
             )
             for (remaining in graceSeconds downTo 1) {
                 if (!isActive) return@launch
@@ -1678,15 +1085,19 @@ class VehicleMonitorForegroundService : Service() {
                         graceTotalSeconds = graceSeconds
                     )
                 }
-                updateOngoingNotification(
-                    title = "${vehicle.displayName} Disconnected",
-                    body = "Turning Hotspot OFF in ${remaining}s…",
-                    includeCancelGrace = true
-                )
-                AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                if (remaining == graceSeconds || remaining <= 5 || remaining % 5 == 0) {
+                    updateOngoingNotification(
+                        channelId = CHANNEL_MONITOR,
+                        title = "${vehicle.displayName} Disconnected",
+                        body = "Turning Hotspot off in ${remaining}s…",
+                        includeCancelGrace = true
+                    )
+                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                }
                 delay(1000L)
             }
 
+            var pendingOff: PendingHotspotOffRequest? = null
             stateMutex.withLock {
                 if (!isActive) return@withLock
                 val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
@@ -1697,19 +1108,27 @@ class VehicleMonitorForegroundService : Service() {
                     batteryPercent = battery.percent,
                     isCharging = battery.isCharging,
                     mobileTxBytes = TrafficStats.getMobileTxBytes(),
-                    mobileRxBytes = TrafficStats.getMobileRxBytes()
+                    mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                    chargingSource = battery.sourceLabel
                 ) ?: return@withLock
 
                 telemetryJob?.cancel()
                 telemetryJob = null
-                persistSessionSafely(ended.session)
-                if (!ended.wasWaitingForUnlockOn) {
-                    handlePostSessionHotspotOff(ended.session.vehicleName, SessionEndReason.AUTO_OFF_GRACE)
+                if (ended.shouldPersist) {
+                    persistSessionSafely(ended.session)
                 }
-                resetBusToIdle(summary = "Ended session for ${ended.session.vehicleName}")
-                updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
-                AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                if (!ended.wasWaitingForUnlockOn) {
+                    pendingOff = preparePostSessionHotspotOffLocked(
+                        ended.session.vehicleName,
+                        SessionEndReason.AUTO_OFF_GRACE
+                    )
+                } else {
+                    resetBusToIdle(summary = "Drive ended for ${ended.session.vehicleName}")
+                    updateIdleOngoingNotification()
+                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                }
             }
+            pendingOff?.let { executePostSessionHotspotOff(it) }
         }
     }
 
@@ -1730,7 +1149,8 @@ class VehicleMonitorForegroundService : Service() {
             )
         }
         updateOngoingNotification(
-            title = "${outcome.vehicle.displayName} • Hotspot ON",
+            channelId = CHANNEL_MONITOR,
+            title = "Connected to ${outcome.vehicle.displayName}",
             body = reason,
             includeCancelGrace = false,
             includeEndSession = true
@@ -1738,10 +1158,7 @@ class VehicleMonitorForegroundService : Service() {
         AutoSpotTileService.requestRefresh(this)
     }
 
-    private suspend fun finishActiveSessionLocked(
-        reason: SessionEndReason,
-        triggerHotspotOff: Boolean
-    ) {
+    private suspend fun finishActiveSessionLocked(reason: SessionEndReason): EndedSessionInfo? {
         graceJob?.cancel()
         graceJob = null
         telemetryJob?.cancel()
@@ -1756,27 +1173,28 @@ class VehicleMonitorForegroundService : Service() {
             batteryPercent = battery.percent,
             isCharging = battery.isCharging,
             mobileTxBytes = TrafficStats.getMobileTxBytes(),
-            mobileRxBytes = TrafficStats.getMobileRxBytes()
+            mobileRxBytes = TrafficStats.getMobileRxBytes(),
+            chargingSource = battery.sourceLabel
         )
 
         if (ended != null) {
-            persistSessionSafely(ended.session)
-            if (triggerHotspotOff && !ended.wasWaitingForUnlockOn) {
-                handlePostSessionHotspotOff(ended.session.vehicleName, reason)
+            if (ended.shouldPersist) {
+                persistSessionSafely(ended.session)
             }
-            resetBusToIdle(summary = "Ended session for ${ended.session.vehicleName}")
+            resetBusToIdle(summary = "Drive ended for ${ended.session.vehicleName}")
         } else {
             resetBusToIdle()
         }
 
-        updateOngoingNotification(
-            title = "AutoSpot Ready",
-            body = "Waiting for your vehicle to connect"
-        )
+        updateIdleOngoingNotification()
         AutoSpotTileService.requestRefresh(this)
+        return ended
     }
 
-    private suspend fun handlePostSessionHotspotOff(vehicleName: String, reason: SessionEndReason) {
+    private fun preparePostSessionHotspotOffLocked(
+        vehicleName: String,
+        reason: SessionEndReason
+    ): PendingHotspotOffRequest {
         LiveAutomationBus.update {
             it.copy(
                 phase = AutomationPhase.TOGGLING_OFF,
@@ -1784,33 +1202,48 @@ class VehicleMonitorForegroundService : Service() {
                 graceTotalSeconds = 0
             )
         }
+        AutoSpotTileService.requestRefresh(this)
+        return PendingHotspotOffRequest(vehicleName = vehicleName, reason = reason)
+    }
+
+    private suspend fun executePostSessionHotspotOff(req: PendingHotspotOffRequest) {
         val result = HotspotAccessibilityService.requestHotspotToggle(
             desiredOn = false,
-            reason = "$vehicleName ${reason.label}"
+            reason = "${req.vehicleName} ${req.reason.label}"
         )
+        stateMutex.withLock {
+            applyPostSessionHotspotOffResultLocked(req, result, resetIdleUi = true)
+        }
+    }
+
+    private fun applyPostSessionHotspotOffResultLocked(
+        req: PendingHotspotOffRequest,
+        result: ToggleResult,
+        resetIdleUi: Boolean
+    ) {
         when (result) {
             is ToggleResult.WaitingForUnlock -> {
-                engine.queueUnlockAutoOff()
-                postActionAlertNotification(
+                engine.queueUnlockAutoOff(SystemClock.elapsedRealtime())
+                postQuietAlertNotification(
                     title = "Hotspot Auto-Off Queued",
-                    body = "$vehicleName disconnected. Unlock your Pixel and hotspot will turn off automatically.",
+                    body = "${req.vehicleName} disconnected. Hotspot will turn off next time you unlock.",
                     includeTetherAction = true
                 )
             }
             is ToggleResult.FallbackRequired -> {
                 if (PixelSystemProbes.isHotspotInterfaceActive()) {
-                    postActionAlertNotification(
-                        title = "Turn Off Pixel Hotspot",
-                        body = "$vehicleName disconnected. Tap to disable hotspot manually.",
+                    postQuietAlertNotification(
+                        title = "Turn Off Hotspot",
+                        body = "${req.vehicleName} disconnected. Tap Hotspot Settings to turn off.",
                         includeTetherAction = true
                     )
                 }
             }
             is ToggleResult.Toggled -> {
                 if (result.nowOn && PixelSystemProbes.isHotspotInterfaceActive()) {
-                    postActionAlertNotification(
-                        title = "Turn Off Pixel Hotspot",
-                        body = "$vehicleName disconnected. Tap to disable hotspot manually.",
+                    postQuietAlertNotification(
+                        title = "Turn Off Hotspot",
+                        body = "${req.vehicleName} disconnected. Tap Hotspot Settings to turn off.",
                         includeTetherAction = true
                     )
                 } else {
@@ -1820,6 +1253,11 @@ class VehicleMonitorForegroundService : Service() {
             is ToggleResult.AlreadyInDesiredState -> {
                 clearActionAlertNotification()
             }
+        }
+        if (resetIdleUi && engine.activeVehicle == null && engine.pendingBlockedVehicleMac == null) {
+            resetBusToIdle(summary = "Drive ended for ${req.vehicleName}")
+            updateIdleOngoingNotification()
+            AutoSpotTileService.requestRefresh(this)
         }
     }
 
@@ -1833,13 +1271,20 @@ class VehicleMonitorForegroundService : Service() {
                     TrafficStats.getMobileTxBytes(),
                     TrafficStats.getMobileRxBytes()
                 )
+                val rxDelta = engine.trafficTracker.accumulatedRxBytes
+                val txDelta = engine.trafficTracker.accumulatedTxBytes
                 val hotspotActive = PixelSystemProbes.isHotspotInterfaceActive()
+                if (hotspotActive) {
+                    HotspotAccessibilityService.hasObservedSoftApInterface = true
+                }
                 val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
 
                 LiveAutomationBus.update { current ->
                     current.copy(
                         sessionDurationSeconds = elapsed,
                         sessionMobileBytesDelta = bytesDelta,
+                        sessionMobileRxBytesDelta = rxDelta,
+                        sessionMobileTxBytesDelta = txDelta,
                         isHotspotActive = hotspotActive || current.hotspotObservedByTile == true,
                         batteryPercent = battery.percent,
                         isCharging = battery.isCharging,
@@ -1853,8 +1298,10 @@ class VehicleMonitorForegroundService : Service() {
 
     private suspend fun handleDeviceUnlocked() {
         if (engine.pendingToggleAfterUnlock == null) return
-        // Give the unlock animation a brief moment to settle before opening Quick Settings
         delay(450L)
+
+        var pendingEnable: PendingHotspotOnRequest? = null
+        var shouldDisableHotspot = false
 
         stateMutex.withLock {
             val activeNorm = BluetoothEventClassifier.normalizeMac(engine.activeVehicle?.macAddress)
@@ -1862,6 +1309,10 @@ class VehicleMonitorForegroundService : Service() {
             val settings = repository.preferences.getSettingsOnce()
             val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
             val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            val ifaceActive = PixelSystemProbes.isHotspotInterfaceActive()
+            if (ifaceActive) {
+                HotspotAccessibilityService.hasObservedSoftApInterface = true
+            }
 
             val outcome = engine.onDeviceUnlocked(
                 freshVehicle = freshVehicle,
@@ -1872,43 +1323,52 @@ class VehicleMonitorForegroundService : Service() {
                 nowEpochMs = System.currentTimeMillis(),
                 elapsedRealtimeMs = SystemClock.elapsedRealtime(),
                 mobileTxBytes = TrafficStats.getMobileTxBytes(),
-                mobileRxBytes = TrafficStats.getMobileRxBytes()
+                mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                chargingSource = battery.sourceLabel,
+                hotspotInterfaceActive = ifaceActive,
+                hasObservedSoftApInterface = HotspotAccessibilityService.hasObservedSoftApInterface
             )
 
             when (outcome) {
                 is UnlockOutcome.NothingPending, is UnlockOutcome.CancelledReconnected -> Unit
                 is UnlockOutcome.CancelledDisconnected -> {
                     clearActionAlertNotification()
-                    LiveAutomationBus.appendTrace("Skipped unlock hotspot activation — vehicle already disconnected")
+                    LiveAutomationBus.appendTrace("Skipped unlock hotspot — car already disconnected")
                     resetBusToIdle()
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                    updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
                 is UnlockOutcome.CancelledDisabled -> {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     clearActionAlertNotification()
-                    outcome.ended?.let { persistSessionSafely(it.session) }
-                    LiveAutomationBus.appendTrace("Cancelled unlock hotspot activation (monitoring disabled)")
+                    outcome.ended?.let { ended ->
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
+                    }
+                    LiveAutomationBus.appendTrace("Cancelled unlock hotspot (auto-start paused)")
                     resetBusToIdle()
-                    updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                    updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
                 is UnlockOutcome.BlockedByGuardrail -> {
                     telemetryJob?.cancel()
                     telemetryJob = null
                     LiveAutomationBus.appendTrace(
-                        "Re-evaluated guardrails at unlock for ${outcome.vehicle.displayName}: ${outcome.evaluation.reason}"
+                        "Paused at unlock for ${outcome.vehicle.displayName}: ${outcome.evaluation.reason}"
                     )
                     applyBlockedState(outcome.vehicle, outcome.evaluation, battery, silentIfDuplicate = false)
                 }
                 is UnlockOutcome.ProceedEnableHotspot -> {
                     val overrideNote = if (outcome.evaluation.chargingOverrideApplied) {
                         "Charging override active (${battery.sourceLabel})"
+                    } else if (engine.manualGuardrailOverrideForSession) {
+                        "Manual override active for this drive"
                     } else {
                         null
                     }
-                    LiveAutomationBus.appendTrace("Pixel unlocked — auto-enabling hotspot for ${outcome.vehicle.displayName}")
+                    LiveAutomationBus.appendTrace("Phone unlocked — starting hotspot for ${outcome.vehicle.displayName}")
                     LiveAutomationBus.update {
                         it.copy(
                             phase = AutomationPhase.TOGGLING_ON,
@@ -1916,30 +1376,71 @@ class VehicleMonitorForegroundService : Service() {
                             chargingOverrideActive = outcome.evaluation.chargingOverrideApplied
                         )
                     }
-                    val result = HotspotAccessibilityService.requestHotspotToggle(
-                        desiredOn = true,
+                    pendingEnable = PendingHotspotOnRequest(
+                        profile = outcome.vehicle,
+                        expectedGeneration = engine.sessionGeneration,
+                        overrideNote = overrideNote,
+                        batteryPercent = battery.percent,
                         reason = "Unlocked while connected to ${outcome.vehicle.displayName}"
                     )
-                    val toggleOutcome = engine.onPostUnlockToggleResult(outcome.vehicle.macAddress, result)
-                    val latestBattery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
-                    applyToggleOutcomeToUi(outcome.vehicle, overrideNote, latestBattery.percent, toggleOutcome)
                 }
-                is UnlockOutcome.ProceedDisableHotspot -> {
-                    LiveAutomationBus.appendTrace("Pixel unlocked — turning off hotspot from completed drive")
-                    val result = HotspotAccessibilityService.requestHotspotToggle(
-                        desiredOn = false,
-                        reason = "Unlocked after vehicle disconnect"
-                    )
-                    engine.onPostDisconnectUnlockOffResult(result)
-                    if (result !is ToggleResult.WaitingForUnlock) {
-                        clearActionAlertNotification()
-                        LiveAutomationBus.update {
-                            it.copy(isHotspotActive = PixelSystemProbes.isHotspotInterfaceActive())
-                        }
-                        updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
-                    }
+                is UnlockOutcome.AlreadyOffNoAction -> {
+                    clearActionAlertNotification()
+                    LiveAutomationBus.appendTrace("Hotspot already off at unlock — no action needed")
+                    LiveAutomationBus.update { it.copy(isHotspotActive = false) }
+                    updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
+                is UnlockOutcome.ProceedDisableHotspot -> {
+                    LiveAutomationBus.appendTrace("Phone unlocked — turning off hotspot from completed drive")
+                    shouldDisableHotspot = true
+                }
+            }
+        }
+
+        pendingEnable?.let { req ->
+            val result = HotspotAccessibilityService.requestHotspotToggle(
+                desiredOn = true,
+                reason = req.reason
+            )
+            val ifaceActive = PixelSystemProbes.isHotspotInterfaceActive()
+            if (ifaceActive) HotspotAccessibilityService.hasObservedSoftApInterface = true
+            val latestBattery = PixelSystemProbes.readBatteryTelemetry(this)
+
+            stateMutex.withLock {
+                if (engine.sessionGeneration != req.expectedGeneration) return@withLock
+                val toggleOutcome = engine.onPostUnlockToggleResult(
+                    targetMac = req.profile.macAddress,
+                    result = result,
+                    hotspotInterfaceActive = ifaceActive,
+                    elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+                    mobileTxBytes = TrafficStats.getMobileTxBytes(),
+                    mobileRxBytes = TrafficStats.getMobileRxBytes()
+                )
+                applyToggleOutcomeToUiLocked(req.profile, req.overrideNote, latestBattery.percent, toggleOutcome)
+            }
+            if ((result is ToggleResult.Toggled && result.nowOn) ||
+                (result is ToggleResult.AlreadyInDesiredState && result.isOn)
+            ) {
+                runCatching { repository.preferences.setQsSelfTestVerified(true) }
+            }
+        }
+
+        if (shouldDisableHotspot) {
+            val result = HotspotAccessibilityService.requestHotspotToggle(
+                desiredOn = false,
+                reason = "Unlocked after car disconnect"
+            )
+            stateMutex.withLock {
+                engine.onPostDisconnectUnlockOffResult(result, SystemClock.elapsedRealtime())
+                if (result !is ToggleResult.WaitingForUnlock) {
+                    clearActionAlertNotification()
+                    LiveAutomationBus.update {
+                        it.copy(isHotspotActive = PixelSystemProbes.isHotspotInterfaceActive())
+                    }
+                    updateIdleOngoingNotification()
+                }
+                AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
             }
         }
     }
@@ -1956,6 +1457,8 @@ class VehicleMonitorForegroundService : Service() {
 
         serviceScope.launch {
             var blockedMacToReevaluate: String? = null
+            var pendingOff: PendingHotspotOffRequest? = null
+
             stateMutex.withLock {
                 val settings = repository.preferences.getSettingsOnce()
                 val outcome = engine.onBatteryUpdate(
@@ -1965,7 +1468,8 @@ class VehicleMonitorForegroundService : Service() {
                     nowEpochMs = System.currentTimeMillis(),
                     elapsedRealtimeMs = SystemClock.elapsedRealtime(),
                     mobileTxBytes = TrafficStats.getMobileTxBytes(),
-                    mobileRxBytes = TrafficStats.getMobileRxBytes()
+                    mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                    chargingSource = battery.sourceLabel
                 )
                 when (outcome) {
                     is BatteryUpdateOutcome.TelemetryOnly -> Unit
@@ -1978,12 +1482,17 @@ class VehicleMonitorForegroundService : Service() {
                         telemetryJob?.cancel()
                         telemetryJob = null
                         LiveAutomationBus.appendTrace(
-                            "Mid-drive battery guardrail triggered (${battery.percent}% < ${outcome.floorPercent}%)"
+                            "Battery protection paused hotspot (${battery.percent}% < ${outcome.floorPercent}%)"
                         )
                         outcome.endedSession?.let { ended ->
-                            persistSessionSafely(ended.session)
+                            if (ended.shouldPersist) {
+                                persistSessionSafely(ended.session)
+                            }
                             if (!ended.wasWaitingForUnlockOn) {
-                                handlePostSessionHotspotOff(outcome.vehicle.displayName, SessionEndReason.BATTERY_GUARDRAIL)
+                                pendingOff = PendingHotspotOffRequest(
+                                    outcome.vehicle.displayName,
+                                    SessionEndReason.BATTERY_GUARDRAIL
+                                )
                             }
                         }
                         if (outcome.waitForChargerToResume) {
@@ -1997,6 +1506,8 @@ class VehicleMonitorForegroundService : Service() {
                                     activeSessionStartMs = null,
                                     sessionDurationSeconds = 0L,
                                     sessionMobileBytesDelta = 0L,
+                                    sessionMobileRxBytesDelta = 0L,
+                                    sessionMobileTxBytesDelta = 0L,
                                     graceRemainingSeconds = null,
                                     graceTotalSeconds = 0,
                                     guardrailStatusNote = note,
@@ -2006,19 +1517,34 @@ class VehicleMonitorForegroundService : Service() {
                                 )
                             }
                             updateOngoingNotification(
+                                channelId = CHANNEL_MONITOR,
                                 title = "${outcome.vehicle.displayName} • Paused (Low Battery)",
-                                body = "Plug into car power to auto-resume"
+                                body = "Plug into car power or tap Turn On Anyway",
+                                includeOverrideGuardrail = true
                             )
                         } else {
                             resetBusToIdle(summary = "Paused ${outcome.vehicle.displayName} (low battery)")
-                            updateOngoingNotification("AutoSpot Ready", "Waiting for your vehicle to connect")
+                            updateIdleOngoingNotification()
                         }
-                        postActionAlertNotification(
+                        postQuietAlertNotification(
                             title = "Hotspot Paused to Save Battery",
-                            body = "Pixel reached ${battery.percent}% (floor ${outcome.floorPercent}%). Plug into car power to resume.",
-                            includeTetherAction = true
+                            body = "Phone reached ${battery.percent}% (floor ${outcome.floorPercent}%). Plug in to resume or tap Turn On Anyway.",
+                            includeTetherAction = true,
+                            includeOverrideAction = outcome.waitForChargerToResume
                         )
                         AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    }
+                }
+            }
+
+            pendingOff?.let { req ->
+                val result = HotspotAccessibilityService.requestHotspotToggle(
+                    desiredOn = false,
+                    reason = "${req.vehicleName} ${req.reason.label}"
+                )
+                stateMutex.withLock {
+                    if (engine.activeVehicle == null) {
+                        engine.onPostDisconnectUnlockOffResult(result, SystemClock.elapsedRealtime())
                     }
                 }
             }
@@ -2043,13 +1569,15 @@ class VehicleMonitorForegroundService : Service() {
         val hotspotStillOn = PixelSystemProbes.isHotspotInterfaceActive()
         LiveAutomationBus.update {
             it.copy(
-                phase = if (it.isMonitorRunning) AutomationPhase.IDLE else AutomationPhase.PAUSED,
+                phase = if (it.isMonitoringEnabled) AutomationPhase.IDLE else AutomationPhase.PAUSED,
                 connectedVehicleMac = null,
                 connectedVehicleName = null,
                 isHotspotActive = hotspotStillOn,
                 activeSessionStartMs = null,
                 sessionDurationSeconds = 0L,
                 sessionMobileBytesDelta = 0L,
+                sessionMobileRxBytesDelta = 0L,
+                sessionMobileTxBytesDelta = 0L,
                 graceRemainingSeconds = null,
                 graceTotalSeconds = 0,
                 guardrailStatusNote = null,
@@ -2068,6 +1596,16 @@ class VehicleMonitorForegroundService : Service() {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java) ?: return
+            val idleChannel = NotificationChannel(
+                CHANNEL_MONITOR_IDLE,
+                getString(R.string.channel_idle_name),
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = getString(R.string.channel_idle_desc)
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+            }
             val monitorChannel = NotificationChannel(
                 CHANNEL_MONITOR,
                 getString(R.string.channel_monitor_name),
@@ -2075,24 +1613,32 @@ class VehicleMonitorForegroundService : Service() {
             ).apply {
                 description = getString(R.string.channel_monitor_desc)
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             }
             val alertChannel = NotificationChannel(
                 CHANNEL_ALERTS,
                 getString(R.string.channel_alerts_name),
-                NotificationManager.IMPORTANCE_HIGH
+                NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = getString(R.string.channel_alerts_desc)
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             }
+            manager.createNotificationChannel(idleChannel)
             manager.createNotificationChannel(monitorChannel)
             manager.createNotificationChannel(alertChannel)
         }
     }
 
     private fun buildOngoingNotification(
+        channelId: String,
         title: String,
         body: String,
         includeCancelGrace: Boolean = false,
-        includeEndSession: Boolean = false
+        includeEndSession: Boolean = false,
+        includeOverrideGuardrail: Boolean = false
     ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -2106,21 +1652,15 @@ class VehicleMonitorForegroundService : Service() {
             PixelSystemProbes.createHotspotSettingsIntent(),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            102,
-            Intent(this, VehicleMonitorForegroundService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_MONITOR)
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_qs_autospot)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setContentIntent(openAppIntent)
-            .addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
 
         when {
             includeCancelGrace -> {
@@ -2130,7 +1670,8 @@ class VehicleMonitorForegroundService : Service() {
                     Intent(this, VehicleMonitorForegroundService::class.java).setAction(ACTION_CANCEL_GRACE),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
-                builder.addAction(0, getString(R.string.action_cancel_grace), cancelGraceIntent)
+                builder.addAction(0, getString(R.string.action_keep_hotspot_on), cancelGraceIntent)
+                builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
             }
             includeEndSession -> {
                 val endSessionIntent = PendingIntent.getService(
@@ -2140,33 +1681,62 @@ class VehicleMonitorForegroundService : Service() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
                 builder.addAction(0, getString(R.string.action_toggle_hotspot_off), endSessionIntent)
+                builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
             }
-            else -> {
-                builder.addAction(0, getString(R.string.action_stop_monitor), stopPendingIntent)
+            includeOverrideGuardrail -> {
+                val overrideIntent = PendingIntent.getService(
+                    this,
+                    105,
+                    Intent(this, VehicleMonitorForegroundService::class.java).setAction(ACTION_OVERRIDE_GUARDRAIL),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                builder.addAction(0, getString(R.string.action_turn_on_anyway), overrideIntent)
+                builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
+            }
+            channelId == CHANNEL_MONITOR -> {
+                builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
             }
         }
 
         return builder.build()
     }
 
+    private fun updateIdleOngoingNotification() {
+        updateOngoingNotification(
+            channelId = CHANNEL_MONITOR_IDLE,
+            title = "AutoSpot Ready",
+            body = "Waiting for your car"
+        )
+    }
+
     private fun updateOngoingNotification(
+        channelId: String,
         title: String,
         body: String,
         includeCancelGrace: Boolean = false,
-        includeEndSession: Boolean = false
+        includeEndSession: Boolean = false,
+        includeOverrideGuardrail: Boolean = false
     ) {
         if (!PixelSystemProbes.hasNotificationPermission(this)) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.notify(
             NOTIFICATION_ID_ONGOING,
-            buildOngoingNotification(title, body, includeCancelGrace, includeEndSession)
+            buildOngoingNotification(
+                channelId = channelId,
+                title = title,
+                body = body,
+                includeCancelGrace = includeCancelGrace,
+                includeEndSession = includeEndSession,
+                includeOverrideGuardrail = includeOverrideGuardrail
+            )
         )
     }
 
-    private fun postActionAlertNotification(
+    private fun postQuietAlertNotification(
         title: String,
         body: String,
-        includeTetherAction: Boolean
+        includeTetherAction: Boolean,
+        includeOverrideAction: Boolean = false
     ) {
         if (!PixelSystemProbes.hasNotificationPermission(this)) return
         val openAppIntent = PendingIntent.getActivity(
@@ -2180,9 +1750,20 @@ class VehicleMonitorForegroundService : Service() {
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent)
+
+        if (includeOverrideAction) {
+            val overrideIntent = PendingIntent.getService(
+                this,
+                202,
+                Intent(this, VehicleMonitorForegroundService::class.java).setAction(ACTION_OVERRIDE_GUARDRAIL),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(0, getString(R.string.action_turn_on_anyway), overrideIntent)
+        }
 
         if (includeTetherAction) {
             val tetherIntent = PendingIntent.getActivity(
@@ -2202,12 +1783,15 @@ class VehicleMonitorForegroundService : Service() {
         LiveAutomationBus.update {
             it.copy(
                 isMonitorRunning = false,
+                isMonitoringEnabled = false,
                 phase = AutomationPhase.PAUSED,
                 connectedVehicleMac = null,
                 connectedVehicleName = null,
                 activeSessionStartMs = null,
                 sessionDurationSeconds = 0L,
                 sessionMobileBytesDelta = 0L,
+                sessionMobileRxBytesDelta = 0L,
+                sessionMobileTxBytesDelta = 0L,
                 graceRemainingSeconds = null,
                 graceTotalSeconds = 0,
                 guardrailStatusNote = null,
@@ -2221,38 +1805,7 @@ class VehicleMonitorForegroundService : Service() {
     }
 
     private fun formatBatteryLabel(percent: Int): String {
-        return if (percent in 0..100) "Battery $percent%" else "Battery telemetry unavailable"
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun safeName(device: BluetoothDevice): String? {
-        return try {
-            if (PixelSystemProbes.hasBluetoothConnectPermission(this)) device.name else null
-        } catch (_: SecurityException) {
-            null
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun safeDeviceType(device: BluetoothDevice): Int {
-        return try {
-            if (PixelSystemProbes.hasBluetoothConnectPermission(this)) {
-                device.type
-            } else {
-                BluetoothDevice.DEVICE_TYPE_UNKNOWN
-            }
-        } catch (_: SecurityException) {
-            BluetoothDevice.DEVICE_TYPE_UNKNOWN
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-        } else {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-        }
+        return if (percent in 0..100) "Battery $percent%" else "Battery unavailable"
     }
 
     override fun onDestroy() {
@@ -2281,11 +1834,13 @@ class VehicleMonitorForegroundService : Service() {
             batteryPercent = battery.percent,
             isCharging = battery.isCharging,
             mobileTxBytes = TrafficStats.getMobileTxBytes(),
-            mobileRxBytes = TrafficStats.getMobileRxBytes()
+            mobileRxBytes = TrafficStats.getMobileRxBytes(),
+            chargingSource = battery.sourceLabel
         )
         engine.clearBlockedState()
-        if (remaining != null && ::repository.isInitialized) {
-            persistenceScope.launch {
+        if (remaining != null && remaining.shouldPersist && ::repository.isInitialized) {
+            val appScope = (application as AutoSpotApplication).applicationScope
+            appScope.launch {
                 runCatching { repository.recordSession(remaining.session) }
             }
         }
@@ -2303,12 +1858,14 @@ class VehicleMonitorForegroundService : Service() {
         LiveAutomationBus.update {
             it.copy(
                 isMonitorRunning = false,
-                phase = AutomationPhase.PAUSED,
+                phase = if (it.isMonitoringEnabled) AutomationPhase.IDLE else AutomationPhase.PAUSED,
                 connectedVehicleMac = null,
                 connectedVehicleName = null,
                 activeSessionStartMs = null,
                 sessionDurationSeconds = 0L,
                 sessionMobileBytesDelta = 0L,
+                sessionMobileRxBytesDelta = 0L,
+                sessionMobileTxBytesDelta = 0L,
                 graceRemainingSeconds = null,
                 graceTotalSeconds = 0,
                 guardrailStatusNote = null,
@@ -2323,9 +1880,8 @@ class VehicleMonitorForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
-
     companion object {
+        private const val CHANNEL_MONITOR_IDLE = "autospot_idle_channel"
         private const val CHANNEL_MONITOR = "autospot_monitor_channel"
         private const val CHANNEL_ALERTS = "autospot_alerts_channel"
         private const val NOTIFICATION_ID_ONGOING = 4001
@@ -2334,6 +1890,7 @@ class VehicleMonitorForegroundService : Service() {
         const val ACTION_START = "com.example.action.START_MONITOR"
         const val ACTION_STOP = "com.example.action.STOP_MONITOR"
         const val ACTION_CANCEL_GRACE = "com.example.action.CANCEL_GRACE"
+        const val ACTION_OVERRIDE_GUARDRAIL = "com.example.action.OVERRIDE_GUARDRAIL"
         const val ACTION_MANUAL_END_SESSION = "com.example.action.MANUAL_END_SESSION"
         const val ACTION_BT_EVENT_CONNECTED = "com.example.action.BT_CONNECTED"
         const val ACTION_BT_EVENT_DISCONNECTED = "com.example.action.BT_DISCONNECTED"
@@ -2351,7 +1908,7 @@ class VehicleMonitorForegroundService : Service() {
             val appContext = context.applicationContext
             if (!PixelSystemProbes.hasBluetoothConnectPermission(appContext)) {
                 LiveAutomationBus.appendTrace(
-                    "Grant Nearby Bluetooth permission before starting monitor",
+                    "Grant Nearby Bluetooth permission before starting car detection",
                     isError = true
                 )
                 return false
@@ -2369,9 +1926,9 @@ class VehicleMonitorForegroundService : Service() {
                 val msg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     e is ForegroundServiceStartNotAllowedException
                 ) {
-                    "OS restricted foreground service start: ${e.message}"
+                    "Background start deferred until car connects"
                 } else {
-                    "Unable to start monitor service: ${e.message}"
+                    "Unable to start car monitor: ${e.message}"
                 }
                 LiveAutomationBus.appendTrace(msg, isError = true)
                 false
@@ -2388,6 +1945,7 @@ class VehicleMonitorForegroundService : Service() {
                 LiveAutomationBus.update {
                     it.copy(
                         isMonitorRunning = false,
+                        isMonitoringEnabled = false,
                         phase = AutomationPhase.PAUSED,
                         graceRemainingSeconds = null,
                         graceTotalSeconds = 0
@@ -2403,6 +1961,20 @@ class VehicleMonitorForegroundService : Service() {
                 .setAction(ACTION_CANCEL_GRACE)
             try {
                 appContext.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun overrideGuardrail(context: Context) {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, VehicleMonitorForegroundService::class.java)
+                .setAction(ACTION_OVERRIDE_GUARDRAIL)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
             } catch (_: Exception) {
             }
         }

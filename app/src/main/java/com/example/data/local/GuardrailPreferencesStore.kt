@@ -31,6 +31,7 @@ data class GuardrailSettings(
     val pauseHotspotOnMidDriveLowBattery: Boolean = true,
     val carWifiSavedConfirmed: Boolean = false,
     val qsTilePositionedConfirmed: Boolean = false,
+    val qsSelfTestVerified: Boolean = false,
     val setupBannerDismissed: Boolean = false,
     val useDynamicColor: Boolean = true
 ) {
@@ -53,6 +54,7 @@ class GuardrailPreferencesStore(private val dataStore: DataStore<Preferences>) {
         val PAUSE_MID_DRIVE_LOW_BATTERY = booleanPreferencesKey("pause_mid_drive_low_battery")
         val CAR_WIFI_CONFIRMED = booleanPreferencesKey("car_wifi_confirmed")
         val QS_TILE_CONFIRMED = booleanPreferencesKey("qs_tile_confirmed")
+        val QS_SELF_TEST_VERIFIED = booleanPreferencesKey("qs_self_test_verified")
         val SETUP_BANNER_DISMISSED = booleanPreferencesKey("setup_banner_dismissed")
         val USE_DYNAMIC_COLOR = booleanPreferencesKey("use_dynamic_color")
     }
@@ -80,6 +82,7 @@ class GuardrailPreferencesStore(private val dataStore: DataStore<Preferences>) {
             pauseHotspotOnMidDriveLowBattery = this[Keys.PAUSE_MID_DRIVE_LOW_BATTERY] ?: true,
             carWifiSavedConfirmed = this[Keys.CAR_WIFI_CONFIRMED] ?: false,
             qsTilePositionedConfirmed = this[Keys.QS_TILE_CONFIRMED] ?: false,
+            qsSelfTestVerified = this[Keys.QS_SELF_TEST_VERIFIED] ?: false,
             setupBannerDismissed = this[Keys.SETUP_BANNER_DISMISSED] ?: false,
             useDynamicColor = this[Keys.USE_DYNAMIC_COLOR] ?: true
         )
@@ -139,6 +142,10 @@ class GuardrailPreferencesStore(private val dataStore: DataStore<Preferences>) {
 
     suspend fun setQsTilePositionedConfirmed(confirmed: Boolean) {
         safeEdit { it[Keys.QS_TILE_CONFIRMED] = confirmed }
+    }
+
+    suspend fun setQsSelfTestVerified(verified: Boolean) {
+        safeEdit { it[Keys.QS_SELF_TEST_VERIFIED] = verified }
     }
 
     suspend fun setSetupBannerDismissed(dismissed: Boolean) {

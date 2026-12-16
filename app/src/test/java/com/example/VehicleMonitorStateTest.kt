@@ -762,4 +762,182 @@ class VehicleMonitorStateTest {
         assertNotNull((deleted as ConnectOutcome.DisabledWhileActive).previousEnded)
         assertNull(engine.activeVehicle)
     }
+
+    @Test
+    fun trafficTrackerTracksRxTxIndependentlyAndSupportsPauseResume() {
+        val tracker = TrafficStatsDeltaTracker()
+        tracker.reset(txBytes = 1_000L, rxBytes = 5_000L, accumulating = true)
+        assertEquals(6_000L, tracker.sample(txBytes = 2_000L, rxBytes = 10_000L))
+        assertEquals(1_000L, tracker.accumulatedTxBytes)
+        assertEquals(5_000L, tracker.accumulatedRxBytes)
+
+        // Pause without resetting, traffic while paused must be ignored, then resume re-anchors
+        tracker.setAccumulating(false)
+        assertEquals(6_000L, tracker.sample(txBytes = 9_000L, rxBytes = 99_000L))
+        tracker.setAccumulating(true, txBytes = 9_000L, rxBytes = 99_000L)
+        assertEquals(7_500L, tracker.sample(txBytes = 9_500L, rxBytes = 100_000L))
+        assertEquals(1_500L, tracker.accumulatedTxBytes)
+        assertEquals(6_000L, tracker.accumulatedRxBytes)
+
+        // Pause with reset clears accumulated totals
+        tracker.setAccumulating(false, resetIfPausing = true)
+        assertEquals(0L, tracker.accumulatedDeltaBytes)
+        assertEquals(0L, tracker.accumulatedRxBytes)
+        assertEquals(0L, tracker.accumulatedTxBytes)
+    }
+
+    @Test
+    fun manualOverrideStartsBlockedVehicleAndSkipsMidDriveBatteryShutoff() {
+        val engine = VehicleMonitorStateEngine()
+        val blocked = engine.onBluetoothProfileConnected(
+            profile = vehicleA,
+            settings = defaultSettings.copy(globalBatteryFloorPercent = 30),
+            batteryPercent = 18,
+            isCharging = false,
+            currentHourOfDay = 12,
+            nowEpochMs = 1_000L
+        )
+        assertTrue(blocked is ConnectOutcome.Blocked)
+        assertEquals(vehicleA.macAddress, engine.pendingBlockedVehicleMac)
+
+        // User taps "Turn On Anyway"
+        val override = engine.onManualOverrideBlockedVehicle(
+            profile = vehicleA,
+            batteryPercent = 18,
+            isCharging = false,
+            chargingSource = "On Battery",
+            nowEpochMs = 2_000L,
+            elapsedRealtimeMs = 2_000L,
+            mobileTxBytes = 100L,
+            mobileRxBytes = 200L
+        )
+        assertTrue(override is ConnectOutcome.StartNewSession)
+        assertNull(engine.pendingBlockedVehicleMac)
+        assertTrue(engine.manualGuardrailOverrideForSession)
+
+        engine.applyHotspotToggleOnResult(
+            targetMac = vehicleA.macAddress,
+            result = ToggleResult.Toggled(nowOn = true),
+            hotspotInterfaceActive = true,
+            elapsedRealtimeMs = 4_000L,
+            mobileTxBytes = 100L,
+            mobileRxBytes = 200L
+        )
+
+        // Battery drops further mid-drive -> manual override keeps hotspot active for this drive
+        val batteryDrop = engine.onBatteryUpdate(
+            settings = defaultSettings.copy(globalBatteryFloorPercent = 30),
+            batteryPercent = 12,
+            isCharging = false,
+            nowEpochMs = 64_000L
+        )
+        assertTrue(batteryDrop is BatteryUpdateOutcome.TelemetryOnly)
+        assertNotNull(engine.activeVehicle)
+
+        val ended = engine.snapshotAndClearActiveSession(
+            reason = SessionEndReason.AUTO_OFF_GRACE,
+            nowEpochMs = 124_000L,
+            elapsedRealtimeMs = 124_000L,
+            batteryPercent = 12,
+            isCharging = false,
+            mobileTxBytes = 1_100L,
+            mobileRxBytes = 4_200L,
+            chargingSource = "On Battery"
+        )!!
+        assertEquals(4_000L, ended.session.mobileRxBytesDelta)
+        assertEquals(1_000L, ended.session.mobileTxBytesDelta)
+        assertEquals(5_000L, ended.session.mobileBytesDelta)
+        assertEquals(120L, ended.session.hotspotActiveSeconds)
+        assertEquals("On Battery", ended.session.chargingSource)
+    }
+
+    @Test
+    fun staleUnlockOffAndLockedWalkByPreventAnnoyingActionsAndPhantomLogs() {
+        val engine = VehicleMonitorStateEngine()
+
+        // 1. Locked walk-by disconnect marks shouldPersist = false
+        engine.onBluetoothProfileConnected(
+            profile = vehicleA,
+            settings = defaultSettings,
+            batteryPercent = 80,
+            isCharging = false,
+            currentHourOfDay = 12,
+            profileType = BluetoothProfile.HEADSET,
+            nowEpochMs = 1_000L
+        )
+        engine.applyHotspotToggleOnResult(
+            targetMac = vehicleA.macAddress,
+            result = ToggleResult.WaitingForUnlock("Locked"),
+            hotspotInterfaceActive = false
+        )
+        val walkByDisconnect = engine.onBluetoothProfileDisconnected(
+            mac = vehicleA.macAddress,
+            profileType = BluetoothProfile.HEADSET,
+            settings = defaultSettings,
+            nowEpochMs = 4_000L
+        ) as DisconnectOutcome.CancelledPendingUnlockAndEnded
+        assertNotNull(walkByDisconnect.ended)
+        assertFalse(walkByDisconnect.ended!!.shouldPersist)
+
+        // 2. Queued unlock-OFF expires cleanly when SoftAP observed off or > 15m elapsed
+        engine.queueUnlockAutoOff(elapsedRealtimeMs = 10_000L)
+        val expiredOutcome = engine.onDeviceUnlocked(
+            freshVehicle = null,
+            settings = defaultSettings,
+            batteryPercent = 80,
+            isCharging = false,
+            currentHourOfDay = 14,
+            elapsedRealtimeMs = 10_000L + VehicleMonitorStateEngine.STALE_UNLOCK_OFF_TIMEOUT_MS,
+            hotspotInterfaceActive = false,
+            hasObservedSoftApInterface = false
+        )
+        assertTrue(expiredOutcome is UnlockOutcome.AlreadyOffNoAction)
+
+        engine.queueUnlockAutoOff(elapsedRealtimeMs = 20_000L)
+        val softApOffOutcome = engine.onDeviceUnlocked(
+            freshVehicle = null,
+            settings = defaultSettings,
+            batteryPercent = 80,
+            isCharging = false,
+            currentHourOfDay = 14,
+            elapsedRealtimeMs = 25_000L,
+            hotspotInterfaceActive = false,
+            hasObservedSoftApInterface = true
+        )
+        assertTrue(softApOffOutcome is UnlockOutcome.AlreadyOffNoAction)
+    }
+
+    @Test
+    fun updateActiveVehicleProfilePreservesBlockedCarAndTileShowsReadyAfterBoot() {
+        val engine = VehicleMonitorStateEngine()
+        engine.onBluetoothProfileConnected(
+            profile = vehicleB.copy(requireCharging = true),
+            settings = defaultSettings,
+            batteryPercent = 80,
+            isCharging = false,
+            currentHourOfDay = 12
+        )
+        assertEquals(vehicleB.macAddress, engine.pendingBlockedVehicleMac)
+
+        engine.updateActiveVehicleProfile(vehicleA.copy(gracePeriodSeconds = 30))
+        assertEquals(vehicleB.macAddress, engine.pendingBlockedVehicleMac)
+
+        val readyAfterBoot = TilePresentationResolver.resolve(
+            hasBtPermission = true,
+            hasBluetoothAdapter = true,
+            isBluetoothEnabled = true,
+            live = LiveAutomationState(isMonitorRunning = false, isMonitoringEnabled = true)
+        )
+        assertEquals(Tile.STATE_ACTIVE, readyAfterBoot.tileState)
+        assertEquals("Ready", readyAfterBoot.subtitle)
+
+        val pausedByUser = TilePresentationResolver.resolve(
+            hasBtPermission = true,
+            hasBluetoothAdapter = true,
+            isBluetoothEnabled = true,
+            live = LiveAutomationState(isMonitorRunning = false, isMonitoringEnabled = false)
+        )
+        assertEquals(Tile.STATE_INACTIVE, pausedByUser.tileState)
+        assertEquals("Paused", pausedByUser.subtitle)
+    }
 }

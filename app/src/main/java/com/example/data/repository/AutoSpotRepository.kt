@@ -31,7 +31,10 @@ data class HistorySummary(
     val averageBatteryDeltaPercent: Int = 0,
     val averageDurationSeconds: Long = 0L,
     val handsFreeCount: Int = 0,
-    val chargingSessionCount: Int = 0
+    val chargingSessionCount: Int = 0,
+    val totalRxBytes: Long = 0L,
+    val totalTxBytes: Long = 0L,
+    val totalHotspotSeconds: Long = 0L
 )
 
 object GuardrailEvaluator {
@@ -106,7 +109,7 @@ object GuardrailEvaluator {
         }
     }
 
-    private fun formatHour(hour: Int): String {
+    fun formatHour(hour: Int): String {
         val normalized = hour.coerceIn(VehicleProfile.MIN_HOUR, VehicleProfile.MAX_HOUR)
         val suffix = if (normalized < 12) "AM" else "PM"
         val display = when {
@@ -176,7 +179,17 @@ class AutoSpotRepository(
         val safeStart = session.startedAt.coerceAtLeast(0L)
         val safeEnd = session.endedAt.coerceAtLeast(safeStart)
         val safeDuration = session.durationSeconds.coerceAtLeast(0L)
-        val safeBytes = session.mobileBytesDelta.coerceAtLeast(0L)
+        val safeRx = session.mobileRxBytesDelta.coerceAtLeast(0L)
+        val safeTx = session.mobileTxBytesDelta.coerceAtLeast(0L)
+        val safeSplitSum = if (Long.MAX_VALUE - safeRx >= safeTx) safeRx + safeTx else Long.MAX_VALUE
+        val safeBytes = maxOf(session.mobileBytesDelta.coerceAtLeast(0L), safeSplitSum)
+        val safeHotspotSeconds = session.hotspotActiveSeconds.coerceAtLeast(0L)
+        val safeChargingSource = session.chargingSource
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .replace('\t', ' ')
+            .trim()
+            .take(32)
         val safeStartBattery = if (session.startBatteryPercent >= 0) {
             session.startBatteryPercent.coerceIn(0, 100)
         } else {
@@ -196,7 +209,11 @@ class AutoSpotRepository(
             mobileBytesDelta = safeBytes,
             startBatteryPercent = safeStartBattery,
             endBatteryPercent = safeEndBattery,
-            endReason = SessionEndReason.fromName(session.endReason).name
+            endReason = SessionEndReason.fromName(session.endReason).name,
+            mobileRxBytesDelta = safeRx,
+            mobileTxBytesDelta = safeTx,
+            hotspotActiveSeconds = safeHotspotSeconds,
+            chargingSource = safeChargingSource
         )
         return dao.insertSessionAndUpdateVehicle(normalizedSession)
     }
@@ -265,6 +282,9 @@ class AutoSpotRepository(
             if (sessions.isEmpty()) return HistorySummary()
             var totalDuration = 0L
             var totalBytes = 0L
+            var totalRx = 0L
+            var totalTx = 0L
+            var totalHotspotSeconds = 0L
             var validBatterySum = 0L
             var validBatteryCount = 0
             var handsFree = 0
@@ -272,7 +292,13 @@ class AutoSpotRepository(
 
             for (session in sessions) {
                 totalDuration += session.durationSeconds.coerceAtLeast(0L)
-                totalBytes += session.mobileBytesDelta.coerceAtLeast(0L)
+                val sessionBytes = session.effectiveMobileBytes
+                totalBytes = if (Long.MAX_VALUE - totalBytes >= sessionBytes) totalBytes + sessionBytes else Long.MAX_VALUE
+                val rx = session.mobileRxBytesDelta.coerceAtLeast(0L)
+                val tx = session.mobileTxBytesDelta.coerceAtLeast(0L)
+                totalRx = if (Long.MAX_VALUE - totalRx >= rx) totalRx + rx else Long.MAX_VALUE
+                totalTx = if (Long.MAX_VALUE - totalTx >= tx) totalTx + tx else Long.MAX_VALUE
+                totalHotspotSeconds += session.effectiveHotspotSeconds
                 if (session.hasValidBatteryTelemetry) {
                     validBatterySum += session.batteryDeltaPercent.toLong()
                     validBatteryCount++
@@ -295,7 +321,10 @@ class AutoSpotRepository(
                 averageBatteryDeltaPercent = avgDelta,
                 averageDurationSeconds = avgDuration,
                 handsFreeCount = handsFree,
-                chargingSessionCount = charging
+                chargingSessionCount = charging,
+                totalRxBytes = totalRx,
+                totalTxBytes = totalTx,
+                totalHotspotSeconds = totalHotspotSeconds
             )
         }
     }

@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.example.AutoSpotApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.system.PixelSystemProbes
@@ -31,7 +32,8 @@ object TilePresentationResolver {
         hasBtPermission: Boolean,
         hasBluetoothAdapter: Boolean,
         isBluetoothEnabled: Boolean,
-        live: LiveAutomationState
+        live: LiveAutomationState,
+        monitoringEnabled: Boolean = live.isMonitoringEnabled
     ): TilePresentation {
         if (!hasBluetoothAdapter) {
             return TilePresentation(
@@ -47,26 +49,26 @@ object TilePresentationResolver {
                 stateDescription = "Bluetooth permission required"
             )
         }
+        if (!monitoringEnabled && !live.isMonitorRunning) {
+            return TilePresentation(
+                tileState = Tile.STATE_INACTIVE,
+                subtitle = "Paused",
+                stateDescription = "Auto-start paused"
+            )
+        }
         if (!isBluetoothEnabled && !live.isMonitorRunning) {
             return TilePresentation(
                 tileState = Tile.STATE_UNAVAILABLE,
                 subtitle = "Bluetooth OFF",
-                stateDescription = "Turn on Bluetooth to monitor vehicles"
-            )
-        }
-        if (!live.isMonitorRunning) {
-            return TilePresentation(
-                tileState = Tile.STATE_INACTIVE,
-                subtitle = "Paused",
-                stateDescription = "Vehicle monitor paused"
+                stateDescription = "Turn on Bluetooth to detect your car"
             )
         }
 
         val (subtitle, stateDesc) = when {
             live.graceRemainingSeconds != null ->
-                "Off in ${live.graceRemainingSeconds}s" to "Disconnect grace countdown"
+                "Off in ${live.graceRemainingSeconds}s" to "Auto-off timer — tap to keep hotspot on"
             live.phase == AutomationPhase.ACTIVE -> {
-                val label = live.connectedVehicleName ?: "Hotspot ON"
+                val label = live.connectedVehicleName ?: "Hotspot On"
                 val desc = if (live.autoOffCancelledForSession) {
                     "Hotspot kept on manually"
                 } else {
@@ -77,14 +79,14 @@ object TilePresentationResolver {
             live.phase == AutomationPhase.TOGGLING_ON ->
                 "Starting hotspot…" to "Starting hotspot"
             live.phase == AutomationPhase.TOGGLING_OFF ->
-                "Stopping hotspot…" to "Stopping hotspot"
+                "Turning off…" to "Turning hotspot off"
             live.phase == AutomationPhase.WAITING_FOR_UNLOCK ->
-                "Unlock to start" to "Waiting for Pixel unlock"
+                "Unlock to start" to "Waiting for phone unlock"
             live.phase == AutomationPhase.FALLBACK_REQUIRED ->
                 "Tap for Hotspot" to "Action required"
             live.phase == AutomationPhase.GUARDRAIL_BLOCKED ->
-                "Battery Guard" to "Paused by guardrail"
-            else -> "Ready" to "Monitoring vehicles"
+                "Paused (Tap)" to "Paused by battery rules — tap to turn on"
+            else -> "Ready" to "Watching for your car"
         }
 
         return TilePresentation(
@@ -146,17 +148,35 @@ class AutoSpotTileService : TileService() {
             return
         }
 
-        if (state.phase == AutomationPhase.FALLBACK_REQUIRED) {
-            launchActivityFromTile(PixelSystemProbes.createHotspotSettingsIntent(), requestCode = 302)
-            return
-        }
-
-        if (state.isMonitorRunning) {
-            VehicleMonitorForegroundService.stop(this)
-        } else {
-            val started = VehicleMonitorForegroundService.startSafely(this)
-            if (!started) {
+        when {
+            state.graceRemainingSeconds != null || state.phase == AutomationPhase.GRACE_COUNTDOWN -> {
+                VehicleMonitorForegroundService.cancelGrace(this)
+            }
+            state.phase == AutomationPhase.GUARDRAIL_BLOCKED -> {
+                VehicleMonitorForegroundService.overrideGuardrail(this)
+            }
+            state.phase == AutomationPhase.FALLBACK_REQUIRED -> {
+                launchActivityFromTile(PixelSystemProbes.createHotspotSettingsIntent(), requestCode = 302)
+                return
+            }
+            !state.isMonitoringEnabled -> {
+                LiveAutomationBus.update {
+                    it.copy(isMonitoringEnabled = true, phase = AutomationPhase.IDLE)
+                }
+                tileScope.launch {
+                    runCatching {
+                        (application as? AutoSpotApplication)?.preferencesStore?.setMonitoringEnabled(true)
+                    }
+                }
+                val started = VehicleMonitorForegroundService.startSafely(this)
+                if (!started) {
+                    launchActivityFromTile(Intent(this, MainActivity::class.java), requestCode = 301)
+                    return
+                }
+            }
+            else -> {
                 launchActivityFromTile(Intent(this, MainActivity::class.java), requestCode = 301)
+                return
             }
         }
         refreshTileVisuals()
@@ -173,7 +193,8 @@ class AutoSpotTileService : TileService() {
             hasBtPermission = hasBtPerm,
             hasBluetoothAdapter = adapter != null,
             isBluetoothEnabled = btEnabled,
-            live = live
+            live = live,
+            monitoringEnabled = live.isMonitoringEnabled
         )
 
         tile.state = presentation.tileState

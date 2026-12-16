@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ElectricCar
@@ -43,13 +45,13 @@ import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.TipsAndUpdates
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -97,6 +99,7 @@ import com.example.system.PairedBluetoothDeviceInfo
 import com.example.system.PixelSystemProbes
 import com.example.ui.AutoSpotUiState
 import com.example.ui.components.StatusPill
+import com.example.ui.components.formatBytes
 import com.example.ui.components.formatHourLabel
 import com.example.ui.components.safeLaunchSettings
 import com.example.ui.theme.LocalAutoSpotColors
@@ -115,8 +118,7 @@ fun VehiclesScreen(
     onToggleVehicleEnabled: (VehicleProfile, Boolean) -> Unit,
     onUpdateVehicle: (VehicleProfile) -> Unit,
     onRemoveVehicle: (String, String) -> Unit,
-    onSetCarWifiConfirmed: (Boolean) -> Unit,
-    onSetQsTileConfirmed: (Boolean) -> Unit,
+    onDismissTips: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -133,18 +135,23 @@ fun VehiclesScreen(
         }
     }
 
+    val bytesByVehicleMac = remember(state.sessions) {
+        state.sessions.groupBy { it.vehicleMac.trim().uppercase() }
+            .mapValues { (_, list) -> list.sumOf { it.effectiveMobileBytes } }
+    }
+
     val btSettingsLabel = stringResource(R.string.action_open_bluetooth_settings)
-    val hotspotSettingsLabel = stringResource(R.string.action_open_hotspot_settings)
     val appInfoLabel = stringResource(R.string.action_open_app_info)
     val accessibilityLabel = stringResource(R.string.action_open_accessibility)
     val batterySettingsLabel = stringResource(R.string.action_open_battery_settings)
+    val securitySettingsLabel = stringResource(R.string.action_open_security_settings)
 
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        item(key = "vehicles_header") {
+        item(key = "cars_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -156,12 +163,12 @@ fun VehiclesScreen(
                         .padding(end = 8.dp)
                 ) {
                     Text(
-                        text = "Vehicles & Setup",
+                        text = "Your Cars",
                         style = MaterialTheme.typography.headlineLarge,
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Per-car Bluetooth rules & Pixel sideload checklist",
+                        text = "Pick which vehicles trigger hotspot automatically",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -180,14 +187,14 @@ fun VehiclesScreen(
             }
         }
 
-        // Interactive 5-Step Guided Setup Card
-        item(key = "vehicles_setup_card") {
+        // Interactive 4-Step Automatic Quick Setup Card (no manual checkboxes!)
+        item(key = "cars_setup_card") {
             val diag = state.diagnostics
             val setupFraction by animateFloatAsState(
                 targetValue = (state.setupCompletedSteps.toFloat() / state.setupTotalSteps.toFloat())
                     .coerceIn(0f, 1f),
                 animationSpec = tween(durationMillis = 400),
-                label = "vehicles_setup_progress"
+                label = "cars_setup_progress"
             )
             val cardBorder by animateColorAsState(
                 targetValue = if (state.isFullyReady) semantic.success.copy(alpha = 0.4f) else Color.Transparent,
@@ -232,7 +239,7 @@ fun VehiclesScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "Pixel Guided Setup (${state.setupCompletedSteps}/${state.setupTotalSteps})",
+                                    text = "Quick Setup (${state.setupCompletedSteps}/${state.setupTotalSteps})",
                                     style = MaterialTheme.typography.titleLarge,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -248,9 +255,9 @@ fun VehiclesScreen(
                             }
                             Text(
                                 text = if (state.isFullyReady) {
-                                    "All 5 Pixel & vehicle checks verified — ready for hands-free drives"
+                                    "All 4 steps verified automatically — ready for hands-free drives"
                                 } else {
-                                    "Follow these 5 steps for 100% hands-free automation"
+                                    "4 quick steps so your hotspot starts & stops automatically"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (state.isFullyReady) semantic.success else MaterialTheme.colorScheme.onSurfaceVariant
@@ -284,8 +291,8 @@ fun VehiclesScreen(
                                 diag.notificationPermissionGranted
                             SetupStepRow(
                                 stepNumber = 1,
-                                title = "Grant Nearby Bluetooth & Notifications",
-                                description = "Monitors active car HFP/A2DP audio profiles with zero location permissions.",
+                                title = "Allow Bluetooth & Notifications",
+                                description = "Detects when your car connects and shows live countdown controls.",
                                 completed = permsDone
                             ) {
                                 if (!permsDone) {
@@ -293,16 +300,16 @@ fun VehiclesScreen(
                                         onClick = onRequestPermissions,
                                         modifier = Modifier.testTag("setup_grant_permissions_button")
                                     ) {
-                                        Text("Grant Permissions")
+                                        Text("Allow Permissions")
                                     }
                                 }
                             }
 
-                            // Step 2: Select Paired Vehicle
+                            // Step 2: Pick Your Car
                             SetupStepRow(
                                 stepNumber = 2,
-                                title = "Pair & Select Your Vehicle(s)",
-                                description = "Pair your EV or car for Calls/Media in Pixel Bluetooth settings (not BLE Phone Key), then add it below.",
+                                title = "Pick Your Car",
+                                description = "Pair your car in Bluetooth settings first, then choose it here.",
                                 completed = state.vehicles.isNotEmpty()
                             ) {
                                 FlowRow(
@@ -328,90 +335,17 @@ fun VehiclesScreen(
                                             )
                                         }
                                     ) {
-                                        Text("BT Settings")
+                                        Text("Bluetooth Settings")
                                     }
                                 }
                             }
 
-                            // Step 3: Save Wi-Fi on Vehicle + Quick Settings Tile Page 1
-                            SetupStepRow(
-                                stepNumber = 3,
-                                title = "Save Hotspot on Car & Place Tile on Page 1",
-                                description = "Connect your car to your Pixel Hotspot once (Tesla: enable \"Remain connected in Drive\"). Put Pixel's Hotspot tile on Page 1 of Quick Settings.",
-                                completed = state.settings.carWifiSavedConfirmed && state.settings.qsTilePositionedConfirmed
-                            ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .toggleable(
-                                                value = state.settings.carWifiSavedConfirmed,
-                                                role = Role.Checkbox,
-                                                onValueChange = onSetCarWifiConfirmed
-                                            )
-                                            .padding(end = 8.dp)
-                                            .testTag("confirm_car_wifi_checkbox")
-                                    ) {
-                                        Checkbox(
-                                            checked = state.settings.carWifiSavedConfirmed,
-                                            onCheckedChange = null
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = "Car Wi-Fi saved (Remain connected in Drive enabled)",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .toggleable(
-                                                value = state.settings.qsTilePositionedConfirmed,
-                                                role = Role.Checkbox,
-                                                onValueChange = onSetQsTileConfirmed
-                                            )
-                                            .padding(end = 8.dp)
-                                            .testTag("confirm_qs_tile_checkbox")
-                                    ) {
-                                        Checkbox(
-                                            checked = state.settings.qsTilePositionedConfirmed,
-                                            onCheckedChange = null
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = "Hotspot tile placed on Quick Settings Page 1",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            safeLaunchSettings(
-                                                context = context,
-                                                targetLabel = hotspotSettingsLabel,
-                                                onError = onShowMessage,
-                                                launch = PixelSystemProbes::openHotspotSettings
-                                            )
-                                        }
-                                    ) {
-                                        Text(hotspotSettingsLabel)
-                                    }
-                                }
-                            }
-
-                            // Step 4: Sideload Restricted Settings + Accessibility Engine
+                            // Step 3: Enable Auto-Toggle Helper
                             val accDone = diag?.accessibilityServiceBound == true
                             SetupStepRow(
-                                stepNumber = 4,
-                                title = "Allow Restricted Settings & Enable Hotspot Engine",
-                                description = "For sideloaded APKs on Pixel: 1) Open App Info → tap ⋮ (top right) → Allow restricted settings. 2) Open Accessibility → turn ON \"AutoSpot Hotspot Engine\".",
+                                stepNumber = 3,
+                                title = "Enable Auto-Toggle Helper",
+                                description = "1) Open App Info → tap ⋮ (top right) → Allow restricted settings. 2) Open Accessibility → turn ON \"AutoSpot Hotspot Helper\".",
                                 completed = accDone
                             ) {
                                 FlowRow(
@@ -447,12 +381,12 @@ fun VehiclesScreen(
                                 }
                             }
 
-                            // Step 5: Pixel Unrestricted Battery
+                            // Step 4: Allow Background Battery (1-tap dialog)
                             val battDone = diag?.ignoringBatteryOptimizations == true
                             SetupStepRow(
-                                stepNumber = 5,
-                                title = "Set Pixel Battery to Unrestricted",
-                                description = "Prevents Pixel Adaptive Battery / Doze from suspending Bluetooth listeners overnight.",
+                                stepNumber = 4,
+                                title = "Allow Background Battery",
+                                description = "Keeps car detection reliable even when your phone has been in a pocket or purse.",
                                 completed = battDone
                             ) {
                                 if (!battDone) {
@@ -477,15 +411,99 @@ fun VehiclesScreen(
             }
         }
 
-        // Configured Vehicles Section Header
-        item(key = "vehicles_list_header") {
+        // Contextual Dismissible Pro Tips (shown once ready until dismissed)
+        if (state.isFullyReady && !state.settings.setupBannerDismissed) {
+            item(key = "cars_pro_tips") {
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cars_pro_tips_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.TipsAndUpdates,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "Tips for Smooth Drives",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            IconButton(
+                                onClick = onDismissTips,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("dismiss_tips_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.action_dismiss),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        if (state.hasTeslaVehicle) {
+                            Text(
+                                text = "• Tesla tip: In your car's Wi-Fi settings for your phone, check \"Remain connected in Drive\".",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "• Quick Settings: Place Android's Hotspot tile on Page 1 so AutoSpot finds it instantly.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "• In-pocket/purse start: Add your car to Extend Unlock (Trusted Devices) so hotspot starts even when your screen is off.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                safeLaunchSettings(
+                                    context = context,
+                                    targetLabel = securitySettingsLabel,
+                                    onError = onShowMessage,
+                                    launch = PixelSystemProbes::openExtendUnlockSettings
+                                )
+                            }
+                        ) {
+                            Text(securitySettingsLabel)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Saved Cars Section Header
+        item(key = "cars_list_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Configured Vehicles",
+                    text = "Saved Cars",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
@@ -500,7 +518,7 @@ fun VehiclesScreen(
         }
 
         if (state.vehicles.isEmpty()) {
-            item(key = "vehicles_empty_state") {
+            item(key = "cars_empty_state") {
                 Card(
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(
@@ -524,12 +542,12 @@ fun VehiclesScreen(
                             modifier = Modifier.size(44.dp)
                         )
                         Text(
-                            text = "No vehicles added yet",
+                            text = "No cars added yet",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Select your car's Bluetooth Calls/Media pairing to enable custom grace timers and smart guardrails.",
+                            text = "Select your car's Bluetooth pairing so AutoSpot turns hotspot on when you drive and off when you park.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -543,7 +561,7 @@ fun VehiclesScreen(
                         ) {
                             Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Choose Paired Bluetooth Vehicle")
+                            Text("Choose Paired Car")
                         }
                     }
                 }
@@ -551,6 +569,18 @@ fun VehiclesScreen(
         } else {
             items(state.vehicles, key = { it.macAddress }) { vehicle ->
                 val isConnected = state.live.connectedVehicleMac?.equals(vehicle.macAddress, ignoreCase = true) == true
+                val totalCarBytes = bytesByVehicleMac[vehicle.macAddress.trim().uppercase()] ?: 0L
+                val drivesText = pluralStringResource(
+                    R.plurals.automated_drives_count,
+                    vehicle.totalSessions,
+                    vehicle.totalSessions
+                )
+                val summaryFoot = if (totalCarBytes > 0L) {
+                    "$drivesText • ${formatBytes(totalCarBytes)} used"
+                } else {
+                    drivesText
+                }
+
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(
@@ -602,7 +632,7 @@ fun VehiclesScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${vehicle.categoryEnum.label} • ${vehicle.macAddress}",
+                                        text = vehicle.categoryEnum.label,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -616,7 +646,7 @@ fun VehiclesScreen(
                                 modifier = Modifier
                                     .testTag("vehicle_switch_${vehicle.macAddress}")
                                     .semantics {
-                                        contentDescription = "Enable automation for ${vehicle.displayName}"
+                                        contentDescription = "Enable hotspot automation for ${vehicle.displayName}"
                                     }
                             )
                         }
@@ -627,7 +657,7 @@ fun VehiclesScreen(
                         ) {
                             if (isConnected) {
                                 StatusPill(
-                                    label = "Connected Now",
+                                    label = "Connected",
                                     contentColor = semantic.success,
                                     containerColor = semantic.successContainer,
                                     icon = Icons.Default.Bluetooth
@@ -642,7 +672,7 @@ fun VehiclesScreen(
                                 )
                             }
                             StatusPill(
-                                label = if (vehicle.gracePeriodSeconds == 0) "Instant Off" else "Grace ${vehicle.gracePeriodSeconds}s",
+                                label = if (vehicle.gracePeriodSeconds == 0) "Instant Off" else "Auto-off ${vehicle.gracePeriodSeconds}s",
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 icon = Icons.Default.Timer
@@ -678,11 +708,7 @@ fun VehiclesScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = pluralStringResource(
-                                    R.plurals.automated_drives_count,
-                                    vehicle.totalSessions,
-                                    vehicle.totalSessions
-                                ),
+                                text = summaryFoot,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -692,7 +718,7 @@ fun VehiclesScreen(
                             ) {
                                 Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Edit Rules")
+                                Text("Edit")
                             }
                         }
                     }
@@ -701,7 +727,7 @@ fun VehiclesScreen(
         }
     }
 
-    // Add Paired Vehicle Bottom Sheet
+    // Add Paired Car Bottom Sheet
     if (showAddSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var manualMode by remember { mutableStateOf(false) }
@@ -731,11 +757,11 @@ fun VehiclesScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
-                    text = "Add Bluetooth Vehicle",
+                    text = "Add a Car",
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
-                    text = "Select your vehicle's active Calls/Media Bluetooth device from Pixel paired devices.",
+                    text = "Pick your car's Bluetooth pairing from your phone's paired devices.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -755,12 +781,12 @@ fun VehiclesScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "Nearby Bluetooth permission is needed to read paired devices.",
+                                text = "Bluetooth permission is needed to see your paired cars.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
                             Button(onClick = onRequestPermissions) {
-                                Text("Grant Bluetooth Permission")
+                                Text("Allow Bluetooth")
                             }
                         }
                     }
@@ -775,11 +801,11 @@ fun VehiclesScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "No new paired Bluetooth devices found on this device.",
+                                text = "No new paired cars found",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Pair your car in Pixel Bluetooth Settings first, or add a profile manually below.",
+                                text = "Pair your car in Bluetooth Settings first, then come back here.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -840,7 +866,7 @@ fun VehiclesScreen(
                                 }
                                 if (device.isLikelyVehicleAudio) {
                                     StatusPill(
-                                        label = "Vehicle Audio",
+                                        label = "Car Audio",
                                         contentColor = semantic.success,
                                         containerColor = semantic.successContainer
                                     )
@@ -858,7 +884,7 @@ fun VehiclesScreen(
                     onClick = { manualMode = !manualMode },
                     modifier = Modifier.testTag("toggle_manual_vehicle_entry")
                 ) {
-                    Text(if (manualMode) "Hide Manual Entry" else "Enter Vehicle Bluetooth MAC Manually")
+                    Text(if (manualMode) "Hide Advanced Entry" else "Advanced: Add by Bluetooth address")
                 }
 
                 AnimatedVisibility(visible = manualMode) {
@@ -866,11 +892,11 @@ fun VehiclesScreen(
                         OutlinedTextField(
                             value = manualName,
                             onValueChange = { manualName = it.take(48) },
-                            label = { Text("Vehicle Name (e.g., Model 3)") },
+                            label = { Text("Car Name (e.g., Model 3)") },
                             singleLine = true,
                             isError = manualName.isNotEmpty() && trimmedName.isEmpty(),
                             supportingText = if (manualName.isNotEmpty() && trimmedName.isEmpty()) {
-                                { Text("Enter a display name for your vehicle") }
+                                { Text("Enter a name for your car") }
                             } else null,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -879,14 +905,14 @@ fun VehiclesScreen(
                         OutlinedTextField(
                             value = manualMac,
                             onValueChange = { manualMac = it.take(17) },
-                            label = { Text("Bluetooth MAC (e.g., AA:BB:CC:DD:EE:FF)") },
+                            label = { Text("Bluetooth Address (e.g., AA:BB:CC:DD:EE:FF)") },
                             singleLine = true,
                             isError = macInputHasError,
                             supportingText = {
                                 when {
-                                    macInputHasError -> Text("Enter 6 hex pairs like AA:BB:CC:DD:EE:FF")
-                                    macAlreadyExists -> Text("This MAC is already configured — saving updates its name & category")
-                                    else -> Text("Case-insensitive 48-bit Bluetooth address")
+                                    macInputHasError -> Text("Enter 6 pairs like AA:BB:CC:DD:EE:FF")
+                                    macAlreadyExists -> Text("This car is already saved — saving updates its name & type")
+                                    else -> Text("Format: AA:BB:CC:DD:EE:FF")
                                 }
                             },
                             modifier = Modifier
@@ -912,7 +938,7 @@ fun VehiclesScreen(
                                 .fillMaxWidth()
                                 .testTag("save_manual_vehicle_button")
                         ) {
-                            Text("Save Vehicle Profile")
+                            Text("Save Car")
                         }
                     }
                 }
@@ -921,7 +947,7 @@ fun VehiclesScreen(
         }
     }
 
-    // Edit Vehicle Rules Bottom Sheet
+    // Edit Car Bottom Sheet
     editingVehicle?.let { current ->
         VehicleRuleEditorSheet(
             vehicle = current,
@@ -937,13 +963,13 @@ fun VehiclesScreen(
         )
     }
 
-    // Destructive Delete Confirmation Dialog
+    // Delete Confirmation Dialog
     vehiclePendingDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { vehiclePendingDelete = null },
             title = { Text("Remove ${target.displayName}?") },
             text = {
-                Text("AutoSpot will stop automating Hotspot for ${target.displayName} (${target.macAddress}). Existing drive logs remain on your device.")
+                Text("AutoSpot will stop automating hotspot for ${target.displayName}. Your drive history stays on your phone.")
             },
             confirmButton = {
                 TextButton(
@@ -988,6 +1014,14 @@ private fun VehicleRuleEditorSheet(
     var quietStart by remember(vehicle.macAddress) { mutableIntStateOf(vehicle.quietStartHour.coerceIn(0, 23)) }
     var quietEnd by remember(vehicle.macAddress) { mutableIntStateOf(vehicle.quietEndHour.coerceIn(0, 23)) }
 
+    var advancedExpanded by remember(vehicle.macAddress) {
+        mutableStateOf(
+            vehicle.requireCharging ||
+                vehicle.customBatteryFloorPercent != null ||
+                vehicle.quietHoursEnabled
+        )
+    }
+
     val trimmedName = displayName.trim()
     val nameInvalid = trimmedName.isEmpty()
 
@@ -1010,7 +1044,7 @@ private fun VehicleRuleEditorSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Vehicle Rules",
+                    text = "Car Settings",
                     style = MaterialTheme.typography.headlineSmall
                 )
                 IconButton(
@@ -1028,11 +1062,11 @@ private fun VehicleRuleEditorSheet(
             OutlinedTextField(
                 value = displayName,
                 onValueChange = { displayName = it.take(48) },
-                label = { Text("Display Name") },
+                label = { Text("Car Name") },
                 singleLine = true,
                 isError = nameInvalid,
                 supportingText = if (nameInvalid) {
-                    { Text("Vehicle name cannot be blank") }
+                    { Text("Car name cannot be blank") }
                 } else null,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1040,7 +1074,7 @@ private fun VehicleRuleEditorSheet(
             )
 
             Text(
-                text = "Vehicle Type",
+                text = "Car Type",
                 style = MaterialTheme.typography.titleSmall
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1054,20 +1088,20 @@ private fun VehicleRuleEditorSheet(
             }
 
             Text(
-                text = "Disconnect Grace Period",
+                text = "Auto-Off Delay",
                 style = MaterialTheme.typography.titleSmall
             )
             Text(
-                text = "Wait before turning Hotspot OFF after Bluetooth disconnects (prevents toggling during brief stops).",
+                text = "Wait before turning Hotspot off after parking (prevents toggling during brief stops).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(4, 10, 15, 30, 60).forEach { secs ->
+                listOf(0, 10, 15, 30, 60).forEach { secs ->
                     FilterChip(
                         selected = graceSeconds == secs,
                         onClick = { graceSeconds = secs },
-                        label = { Text("${secs}s") },
+                        label = { Text(if (secs == 0) "Instant" else "${secs}s") },
                         modifier = Modifier.testTag("grace_chip_${secs}s")
                     )
                 }
@@ -1080,161 +1114,192 @@ private fun VehicleRuleEditorSheet(
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .toggleable(
-                        value = requireCharging,
-                        role = Role.Switch,
-                        onValueChange = { requireCharging = it }
-                    )
+                    .clickable(role = Role.Button) { advancedExpanded = !advancedExpanded }
                     .padding(vertical = 4.dp)
-                    .testTag("vehicle_require_charging_switch"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .testTag("toggle_advanced_car_rules"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp)
-                ) {
-                    Text("Require Car Charger", style = MaterialTheme.typography.titleSmall)
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "Only auto-enable hotspot when Pixel is charging in this vehicle",
+                        text = "Advanced Rules",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Charger requirement, custom battery limit & quiet hours",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Switch(
-                    checked = requireCharging,
-                    onCheckedChange = null
+                Icon(
+                    imageVector = if (advancedExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = "Toggle advanced rules"
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .toggleable(
-                        value = useCustomFloor,
-                        role = Role.Switch,
-                        onValueChange = { useCustomFloor = it }
-                    )
-                    .padding(vertical = 4.dp)
-                    .testTag("vehicle_custom_floor_switch"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp)
-                ) {
-                    Text("Custom Battery Floor", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        if (useCustomFloor) "Override global floor with $customFloor%" else "Using global floor ($globalFloor%)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = useCustomFloor,
-                    onCheckedChange = null
-                )
-            }
-            AnimatedVisibility(visible = useCustomFloor) {
-                Slider(
-                    value = customFloor.toFloat(),
-                    onValueChange = { raw ->
-                        customFloor = (((raw - 10f) / 5f).roundToInt() * 5 + 10).coerceIn(10, 50)
-                    },
-                    valueRange = 10f..50f,
-                    steps = 7,
-                    modifier = Modifier.semantics { stateDescription = "$customFloor%" }
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .toggleable(
-                        value = quietEnabled,
-                        role = Role.Switch,
-                        onValueChange = { quietEnabled = it }
-                    )
-                    .padding(vertical = 4.dp)
-                    .testTag("vehicle_quiet_hours_switch"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp)
-                ) {
-                    Text("Quiet Hours Schedule", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Skip auto-hotspot between ${formatHourLabel(quietStart)} – ${formatHourLabel(quietEnd)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = quietEnabled,
-                    onCheckedChange = null
-                )
-            }
-            AnimatedVisibility(visible = quietEnabled) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    androidx.compose.foundation.layout.BoxWithConstraints(
-                        modifier = Modifier.fillMaxWidth()
+            AnimatedVisibility(visible = advancedExpanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .toggleable(
+                                value = requireCharging,
+                                role = Role.Switch,
+                                onValueChange = { requireCharging = it }
+                            )
+                            .padding(vertical = 4.dp)
+                            .testTag("vehicle_require_charging_switch"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        val useRow = maxWidth >= 320.dp
-                        if (useRow) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                HourStepperCard(
-                                    label = "Start",
-                                    hour = quietStart,
-                                    onDecrease = { quietStart = (quietStart + 23) % 24 },
-                                    onIncrease = { quietStart = (quietStart + 1) % 24 },
-                                    modifier = Modifier.weight(1f)
-                                )
-                                HourStepperCard(
-                                    label = "End",
-                                    hour = quietEnd,
-                                    onDecrease = { quietEnd = (quietEnd + 23) % 24 },
-                                    onIncrease = { quietEnd = (quietEnd + 1) % 24 },
-                                    modifier = Modifier.weight(1f)
-                                )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text("Require Car Charger", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Only start hotspot when phone is charging in this car",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = requireCharging,
+                            onCheckedChange = null
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .toggleable(
+                                value = useCustomFloor,
+                                role = Role.Switch,
+                                onValueChange = { useCustomFloor = it }
+                            )
+                            .padding(vertical = 4.dp)
+                            .testTag("vehicle_custom_floor_switch"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text("Custom Battery Limit", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (useCustomFloor) "Override global limit with $customFloor%" else "Using global limit ($globalFloor%)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = useCustomFloor,
+                            onCheckedChange = null
+                        )
+                    }
+                    AnimatedVisibility(visible = useCustomFloor) {
+                        Slider(
+                            value = customFloor.toFloat(),
+                            onValueChange = { raw ->
+                                customFloor = (((raw - 10f) / 5f).roundToInt() * 5 + 10).coerceIn(10, 50)
+                            },
+                            valueRange = 10f..50f,
+                            steps = 7,
+                            modifier = Modifier.semantics { stateDescription = "$customFloor%" }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .toggleable(
+                                value = quietEnabled,
+                                role = Role.Switch,
+                                onValueChange = { quietEnabled = it }
+                            )
+                            .padding(vertical = 4.dp)
+                            .testTag("vehicle_quiet_hours_switch"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text("Quiet Hours", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Skip auto-hotspot between ${formatHourLabel(quietStart)} – ${formatHourLabel(quietEnd)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = quietEnabled,
+                            onCheckedChange = null
+                        )
+                    }
+                    AnimatedVisibility(visible = quietEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                                val useRow = maxWidth >= 320.dp
+                                if (useRow) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        HourStepperCard(
+                                            label = "Start",
+                                            hour = quietStart,
+                                            onDecrease = { quietStart = (quietStart + 23) % 24 },
+                                            onIncrease = { quietStart = (quietStart + 1) % 24 },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        HourStepperCard(
+                                            label = "End",
+                                            hour = quietEnd,
+                                            onDecrease = { quietEnd = (quietEnd + 23) % 24 },
+                                            onIncrease = { quietEnd = (quietEnd + 1) % 24 },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        HourStepperCard(
+                                            label = "Start",
+                                            hour = quietStart,
+                                            onDecrease = { quietStart = (quietStart + 23) % 24 },
+                                            onIncrease = { quietStart = (quietStart + 1) % 24 },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        HourStepperCard(
+                                            label = "End",
+                                            hour = quietEnd,
+                                            onDecrease = { quietEnd = (quietEnd + 23) % 24 },
+                                            onIncrease = { quietEnd = (quietEnd + 1) % 24 },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
                             }
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                HourStepperCard(
-                                    label = "Start",
-                                    hour = quietStart,
-                                    onDecrease = { quietStart = (quietStart + 23) % 24 },
-                                    onIncrease = { quietStart = (quietStart + 1) % 24 },
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                HourStepperCard(
-                                    label = "End",
-                                    hour = quietEnd,
-                                    onDecrease = { quietEnd = (quietEnd + 23) % 24 },
-                                    onIncrease = { quietEnd = (quietEnd + 1) % 24 },
-                                    modifier = Modifier.fillMaxWidth()
+                            if (quietStart == quietEnd) {
+                                Text(
+                                    text = "Same start & end hour disables quiet hours.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-                    }
-                    if (quietStart == quietEnd) {
-                        Text(
-                            text = "Same start & end hour disables the quiet-hours window.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }

@@ -4,11 +4,11 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 
 enum class SessionEndReason(val label: String) {
-    AUTO_OFF_GRACE("Auto-Off After Grace"),
-    MANUAL_OFF("Manually Ended"),
-    BATTERY_GUARDRAIL("Paused by Battery Floor"),
-    DISCONNECTED("Vehicle Disconnected"),
-    SERVICE_STOPPED("Monitor Paused");
+    AUTO_OFF_GRACE("Auto-Off"),
+    MANUAL_OFF("Turned Off Manually"),
+    BATTERY_GUARDRAIL("Battery Protection"),
+    DISCONNECTED("Car Disconnected"),
+    SERVICE_STOPPED("Auto-Start Paused");
 
     companion object {
         fun fromName(name: String): SessionEndReason =
@@ -30,7 +30,11 @@ data class DriveSession(
     val endBatteryPercent: Int,
     val wasCharging: Boolean,
     val hotspotAutoToggled: Boolean,
-    val endReason: String = SessionEndReason.AUTO_OFF_GRACE.name
+    val endReason: String = SessionEndReason.AUTO_OFF_GRACE.name,
+    val mobileRxBytesDelta: Long = 0L,
+    val mobileTxBytesDelta: Long = 0L,
+    val hotspotActiveSeconds: Long = 0L,
+    val chargingSource: String = ""
 ) {
     val hasValidBatteryTelemetry: Boolean
         get() = startBatteryPercent in 0..100 && endBatteryPercent in 0..100
@@ -40,4 +44,26 @@ data class DriveSession(
 
     val endReasonEnum: SessionEndReason
         get() = SessionEndReason.fromName(endReason)
+
+    val effectiveHotspotSeconds: Long
+        get() = if (hotspotActiveSeconds > 0L) hotspotActiveSeconds else durationSeconds.coerceAtLeast(0L)
+
+    val hasSplitTrafficTelemetry: Boolean
+        get() = mobileRxBytesDelta > 0L || mobileTxBytesDelta > 0L
+
+    val effectiveMobileBytes: Long
+        get() {
+            val rx = mobileRxBytesDelta.coerceAtLeast(0L)
+            val tx = mobileTxBytesDelta.coerceAtLeast(0L)
+            val splitSum = if (Long.MAX_VALUE - rx >= tx) rx + tx else Long.MAX_VALUE
+            return maxOf(mobileBytesDelta.coerceAtLeast(0L), splitSum)
+        }
+
+    val averageBytesPerMinute: Long
+        get() {
+            val secs = effectiveHotspotSeconds
+            val bytes = effectiveMobileBytes
+            if (secs <= 0L || bytes <= 0L) return 0L
+            return ((bytes.toDouble() * 60.0) / secs.toDouble()).toLong().coerceAtLeast(0L)
+        }
 }

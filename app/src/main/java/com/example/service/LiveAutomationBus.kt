@@ -8,16 +8,16 @@ import java.util.Calendar
 import java.util.Locale
 
 enum class AutomationPhase(val label: String) {
-    IDLE("Ready to Drive"),
+    IDLE("Ready for Your Car"),
     PAUSED("Auto-Start Paused"),
-    CONNECTED("Vehicle Detected"),
-    TOGGLING_ON("Enabling Hotspot"),
-    ACTIVE("Hotspot Active"),
-    GRACE_COUNTDOWN("Disconnect Grace"),
-    TOGGLING_OFF("Disabling Hotspot"),
-    GUARDRAIL_BLOCKED("Paused by Guardrail"),
-    WAITING_FOR_UNLOCK("Unlock to Start"),
-    FALLBACK_REQUIRED("Action Required")
+    CONNECTED("Car Connected"),
+    TOGGLING_ON("Starting Hotspot…"),
+    ACTIVE("Hotspot On"),
+    GRACE_COUNTDOWN("Car Disconnected"),
+    TOGGLING_OFF("Turning Hotspot Off…"),
+    GUARDRAIL_BLOCKED("Paused by Battery Rules"),
+    WAITING_FOR_UNLOCK("Unlock Phone to Start"),
+    FALLBACK_REQUIRED("Tap to Turn On Hotspot")
 }
 
 data class TraceEntry(
@@ -28,12 +28,14 @@ data class TraceEntry(
 
 data class LiveAutomationState(
     val isMonitorRunning: Boolean = false,
+    val isMonitoringEnabled: Boolean = true,
     val isAccessibilityBound: Boolean = false,
-    val phase: AutomationPhase = AutomationPhase.PAUSED,
+    val phase: AutomationPhase = AutomationPhase.IDLE,
     val connectedVehicleMac: String? = null,
     val connectedVehicleName: String? = null,
     val isHotspotActive: Boolean = false,
     val hotspotObservedByTile: Boolean? = null,
+    val qsTileVerified: Boolean = false,
     val batteryPercent: Int = 100,
     val isCharging: Boolean = false,
     val chargingSource: String = "On Battery",
@@ -42,6 +44,8 @@ data class LiveAutomationState(
     val activeSessionStartMs: Long? = null,
     val sessionDurationSeconds: Long = 0L,
     val sessionMobileBytesDelta: Long = 0L,
+    val sessionMobileRxBytesDelta: Long = 0L,
+    val sessionMobileTxBytesDelta: Long = 0L,
     val graceRemainingSeconds: Int? = null,
     val graceTotalSeconds: Int = 0,
     val lastOutcomeSummary: String? = null,

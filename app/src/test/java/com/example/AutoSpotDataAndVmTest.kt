@@ -11,6 +11,10 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.lifecycle.viewModelScope
+import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AutoSpotDao
 import com.example.data.local.AutoSpotDatabase
@@ -21,6 +25,8 @@ import com.example.data.model.SessionEndReason
 import com.example.data.model.VehicleCategory
 import com.example.data.model.VehicleProfile
 import com.example.data.repository.AutoSpotRepository
+import com.example.data.repository.DriveHistoryAnalytics
+import com.example.data.repository.HistoryTimeRange
 import com.example.service.AutomationPhase
 import com.example.service.LiveAutomationBus
 import com.example.service.LiveAutomationState
@@ -59,6 +65,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.util.TimeZone
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -114,9 +121,257 @@ class AutoSpotDataAndVmTest {
     }
 
     @Test
+    fun roomMigration1To2PreservesExistingVehiclesAndSessionsWithCleanDefaults() = runBlocking {
+        withTimeout(5_000L) {
+            val dbFile = tempFolder.newFile("autospot_migration_v1.db").apply { delete() }
+            val helper = FrameworkSQLiteOpenHelperFactory().create(
+                SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(dbFile.absolutePath)
+                    .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL(
+                                """
+                                CREATE TABLE IF NOT EXISTS `vehicle_profiles` (
+                                    `macAddress` TEXT NOT NULL,
+                                    `displayName` TEXT NOT NULL,
+                                    `vehicleCategory` TEXT NOT NULL,
+                                    `isEnabled` INTEGER NOT NULL,
+                                    `gracePeriodSeconds` INTEGER NOT NULL,
+                                    `requireCharging` INTEGER NOT NULL,
+                                    `customBatteryFloorPercent` INTEGER,
+                                    `quietHoursEnabled` INTEGER NOT NULL,
+                                    `quietStartHour` INTEGER NOT NULL,
+                                    `quietEndHour` INTEGER NOT NULL,
+                                    `lastConnectedAt` INTEGER,
+                                    `totalSessions` INTEGER NOT NULL,
+                                    PRIMARY KEY(`macAddress`)
+                                )
+                                """.trimIndent()
+                            )
+                            db.execSQL(
+                                """
+                                CREATE TABLE IF NOT EXISTS `drive_sessions` (
+                                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                    `vehicleMac` TEXT NOT NULL,
+                                    `vehicleName` TEXT NOT NULL,
+                                    `startedAt` INTEGER NOT NULL,
+                                    `endedAt` INTEGER NOT NULL,
+                                    `durationSeconds` INTEGER NOT NULL,
+                                    `mobileBytesDelta` INTEGER NOT NULL,
+                                    `startBatteryPercent` INTEGER NOT NULL,
+                                    `endBatteryPercent` INTEGER NOT NULL,
+                                    `wasCharging` INTEGER NOT NULL,
+                                    `hotspotAutoToggled` INTEGER NOT NULL,
+                                    `endReason` TEXT NOT NULL
+                                )
+                                """.trimIndent()
+                            )
+                            db.execSQL(
+                                """
+                                INSERT INTO `vehicle_profiles` VALUES (
+                                    'AA:BB:CC:DD:EE:FF', 'Model Y', 'EV', 1, 10, 0, NULL, 0, 23, 6, 1700000000000, 3
+                                )
+                                """.trimIndent()
+                            )
+                            db.execSQL(
+                                """
+                                INSERT INTO `drive_sessions` VALUES (
+                                    1, 'AA:BB:CC:DD:EE:FF', 'Model Y', 1700000000000, 1700000600000, 600, 5242880, 82, 85, 1, 1, 'AUTO_OFF_GRACE'
+                                )
+                                """.trimIndent()
+                            )
+                        }
+
+                        override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    })
+                    .build()
+            )
+            helper.writableDatabase.close()
+            helper.close()
+
+            val migratedDb = Room.databaseBuilder(
+                context,
+                AutoSpotDatabase::class.java,
+                dbFile.absolutePath
+            ).allowMainThreadQueries()
+                .addMigrations(AutoSpotDatabase.MIGRATION_1_2)
+                .build()
+
+            try {
+                val migratedDao = migratedDb.autoSpotDao()
+                val vehicles = migratedDao.getAllVehiclesOnce()
+                assertEquals(1, vehicles.size)
+                assertEquals("Model Y", vehicles.single().displayName)
+                assertEquals(3, vehicles.single().totalSessions)
+
+                val sessions = migratedDao.getSessionsOnce()
+                assertEquals(1, sessions.size)
+                val v1Row = sessions.single()
+                assertEquals(5_242_880L, v1Row.mobileBytesDelta)
+                assertEquals(0L, v1Row.mobileRxBytesDelta)
+                assertEquals(0L, v1Row.mobileTxBytesDelta)
+                assertEquals(0L, v1Row.hotspotActiveSeconds)
+                assertEquals("", v1Row.chargingSource)
+                assertEquals(600L, v1Row.effectiveHotspotSeconds)
+
+                // Verify new v2 writes succeed on the migrated DB
+                val v2Repo = AutoSpotRepository(migratedDao, preferencesStore)
+                v2Repo.recordSession(
+                    DriveSession(
+                        vehicleMac = "AA:BB:CC:DD:EE:FF",
+                        vehicleName = "Model Y",
+                        startedAt = 1_700_010_000_000L,
+                        endedAt = 1_700_010_300_000L,
+                        durationSeconds = 300L,
+                        mobileBytesDelta = 0L,
+                        startBatteryPercent = 85,
+                        endBatteryPercent = 88,
+                        wasCharging = true,
+                        hotspotAutoToggled = true,
+                        mobileRxBytesDelta = 8_000_000L,
+                        mobileTxBytesDelta = 2_000_000L,
+                        hotspotActiveSeconds = 290L,
+                        chargingSource = "Wireless Pad"
+                    )
+                )
+                val afterWrite = migratedDao.getSessionsOnce()
+                assertEquals(2, afterWrite.size)
+                val v2Row = afterWrite.first()
+                assertEquals(10_000_000L, v2Row.mobileBytesDelta)
+                assertEquals(8_000_000L, v2Row.mobileRxBytesDelta)
+                assertEquals(2_000_000L, v2Row.mobileTxBytesDelta)
+                assertEquals(290L, v2Row.hotspotActiveSeconds)
+                assertEquals("Wireless Pad", v2Row.chargingSource)
+            } finally {
+                migratedDb.close()
+            }
+        }
+    }
+
+    @Test
+    fun driveHistoryAnalyticsFiltersGroupsDailyBucketsAndBuildsChartBars() {
+        val utc = TimeZone.getTimeZone("UTC")
+        // Anchor "now" at 2026-12-16T15:00:00Z
+        val dec16Noon = 1_797_433_200_000L
+        val dec16Morning = dec16Noon - 3_600_000L
+        val dec15Afternoon = dec16Noon - 24L * 3_600_000L
+        val dec10Morning = dec16Noon - 6L * 24L * 3_600_000L
+        val dec01Morning = dec16Noon - 15L * 24L * 3_600_000L
+
+        val sessions = listOf(
+            DriveSession(
+                id = 1L,
+                vehicleMac = "AA:11",
+                vehicleName = "Model Y",
+                startedAt = dec16Morning,
+                endedAt = dec16Morning + 600_000L,
+                durationSeconds = 600L,
+                mobileBytesDelta = 5_000_000L,
+                startBatteryPercent = 80,
+                endBatteryPercent = 78,
+                wasCharging = false,
+                hotspotAutoToggled = true,
+                mobileRxBytesDelta = 4_000_000L,
+                mobileTxBytesDelta = 1_000_000L,
+                hotspotActiveSeconds = 590L,
+                chargingSource = "On Battery"
+            ),
+            DriveSession(
+                id = 2L,
+                vehicleMac = "AA:11",
+                vehicleName = "Model Y",
+                startedAt = dec16Noon,
+                endedAt = dec16Noon + 900_000L,
+                durationSeconds = 900L,
+                mobileBytesDelta = 15_000_000L,
+                startBatteryPercent = 78,
+                endBatteryPercent = 84,
+                wasCharging = true,
+                hotspotAutoToggled = true,
+                mobileRxBytesDelta = 12_000_000L,
+                mobileTxBytesDelta = 3_000_000L,
+                hotspotActiveSeconds = 880L,
+                chargingSource = "Wireless Pad"
+            ),
+            DriveSession(
+                id = 3L,
+                vehicleMac = "AA:11",
+                vehicleName = "Model Y",
+                startedAt = dec15Afternoon,
+                endedAt = dec15Afternoon + 300_000L,
+                durationSeconds = 300L,
+                mobileBytesDelta = 2_000_000L,
+                startBatteryPercent = 90,
+                endBatteryPercent = 89,
+                wasCharging = false,
+                hotspotAutoToggled = true,
+                hotspotActiveSeconds = 295L
+            ),
+            DriveSession(
+                id = 4L,
+                vehicleMac = "AA:11",
+                vehicleName = "Model Y",
+                startedAt = dec10Morning,
+                endedAt = dec10Morning + 300_000L,
+                durationSeconds = 300L,
+                mobileBytesDelta = 4_000_000L,
+                startBatteryPercent = -1,
+                endBatteryPercent = -1,
+                wasCharging = false,
+                hotspotAutoToggled = true
+            ),
+            DriveSession(
+                id = 5L,
+                vehicleMac = "AA:11",
+                vehicleName = "Model Y",
+                startedAt = dec01Morning,
+                endedAt = dec01Morning + 300_000L,
+                durationSeconds = 300L,
+                mobileBytesDelta = 8_000_000L,
+                startBatteryPercent = 60,
+                endBatteryPercent = 65,
+                wasCharging = true,
+                hotspotAutoToggled = true
+            )
+        )
+
+        val last7 = DriveHistoryAnalytics.filterByRange(sessions, HistoryTimeRange.LAST_7_DAYS, dec16Noon, utc)
+        assertEquals(listOf(1L, 2L, 3L, 4L), last7.map { it.id })
+
+        val last30 = DriveHistoryAnalytics.filterByRange(sessions, HistoryTimeRange.LAST_30_DAYS, dec16Noon, utc)
+        assertEquals(5, last30.size)
+
+        val buckets = DriveHistoryAnalytics.groupByDay(last7, dec16Noon, utc)
+        assertEquals(3, buckets.size)
+        assertEquals("Today", buckets[0].fullDateLabel)
+        assertEquals(20_000_000L, buckets[0].totalBytes)
+        assertEquals(16_000_000L, buckets[0].rxBytes)
+        assertEquals(4_000_000L, buckets[0].txBytes)
+        assertEquals(1_470L, buckets[0].hotspotActiveSeconds)
+        assertEquals(2, buckets[0].driveCount)
+        assertEquals(4, buckets[0].netBatteryDeltaPercent) // -2 + +6 = +4
+
+        assertEquals("Yesterday", buckets[1].fullDateLabel)
+        assertEquals(2_000_000L, buckets[1].totalBytes)
+        assertNull(buckets[2].netBatteryDeltaPercent)
+
+        val bars7 = DriveHistoryAnalytics.buildChartBars(last7, HistoryTimeRange.LAST_7_DAYS, dec16Noon, utc)
+        assertEquals(7, bars7.size)
+        assertTrue(bars7.last().isToday)
+        assertEquals("Today", bars7.last().axisLabel)
+        assertEquals(20_000_000L, bars7.last().totalBytes)
+
+        val bars30 = DriveHistoryAnalytics.buildChartBars(last30, HistoryTimeRange.LAST_30_DAYS, dec16Noon, utc)
+        assertEquals(30, bars30.size)
+
+        val today = DriveHistoryAnalytics.computeTodayStats(sessions, dec16Noon, utc)
+        assertNotNull(today)
+        assertEquals(20_000_000L, today!!.totalBytes)
+    }
+
+    @Test
     fun daoAndRepositoryNormalizeMacsAndPreventCaseDuplicates() = runBlocking {
         withTimeout(5_000L) {
-            // Simulate legacy lowercase/untrimmed row inserted directly into DAO
             dao.upsertVehicle(
                 VehicleProfile(
                     macAddress = "aa:bb:cc:dd:ee:ff",
@@ -125,12 +380,10 @@ class AutoSpotDataAndVmTest {
                 )
             )
 
-            // Case-insensitive & whitespace-insensitive lookup succeeds
             val found = repository.getVehicleByMac("  AA:BB:CC:DD:EE:FF ")
             assertNotNull(found)
             assertEquals("Legacy Model 3", found?.displayName)
 
-            // Upserting normalized/dash-formatted MAC replaces case-variant instead of duplicating
             repository.upsertVehicle(
                 VehicleProfile(
                     macAddress = "  aa-bb-cc-dd-ee-ff ",
@@ -152,7 +405,6 @@ class AutoSpotDataAndVmTest {
             assertEquals(0, saved.quietStartHour)
             assertEquals(23, saved.quietEndHour)
 
-            // Case-insensitive delete removes the row
             repository.deleteVehicle("aa:bb:cc:dd:ee:ff")
             assertTrue(repository.getAllVehiclesOnce().isEmpty())
         }
@@ -179,7 +431,7 @@ class AutoSpotDataAndVmTest {
                     vehicleMac = " 33:33:33:33:33:33 ",
                     vehicleName = "  ",
                     startedAt = 2_000L,
-                    endedAt = 1_000L, // out-of-order timestamp gets clamped >= startedAt
+                    endedAt = 1_000L,
                     durationSeconds = -10L,
                     mobileBytesDelta = -500L,
                     startBatteryPercent = -1,
@@ -255,7 +507,6 @@ class AutoSpotDataAndVmTest {
             assertEquals(6_144L, summary.totalMobileBytes)
             assertEquals(0, summary.averageBatteryDeltaPercent)
 
-            // Late session flush after vehicle deletion must succeed safely
             val lateId = repository.recordSession(
                 DriveSession(
                     vehicleMac = mac,
@@ -304,11 +555,11 @@ class AutoSpotDataAndVmTest {
 
             preferencesStore.setGlobalBatteryFloor(35)
             preferencesStore.setMonitoringEnabled(false)
-            preferencesStore.setCarWifiSavedConfirmed(true)
+            preferencesStore.setQsSelfTestVerified(true)
             val updated = preferencesStore.getSettingsOnce()
             assertEquals(35, updated.globalBatteryFloorPercent)
             assertFalse(updated.monitoringEnabled)
-            assertTrue(updated.carWifiSavedConfirmed)
+            assertTrue(updated.qsSelfTestVerified)
         }
     }
 
@@ -325,7 +576,6 @@ class AutoSpotDataAndVmTest {
             )
             assertEquals(GuardrailSettings(), ioFailingStore.settingsFlow.first())
             assertEquals(GuardrailSettings(), ioFailingStore.getSettingsOnce())
-            // Writes should not throw
             ioFailingStore.setMonitoringEnabled(false)
             ioFailingStore.setGlobalBatteryFloor(30)
 
@@ -341,7 +591,6 @@ class AutoSpotDataAndVmTest {
             assertEquals(GuardrailSettings(), corruptFlowStore.getSettingsOnce())
             corruptFlowStore.setOverrideWhenCharging(false)
 
-            // Real corrupt bytes on disk recovered by ReplaceFileCorruptionHandler
             val corruptFile = tempFolder.newFile("corrupt.preferences_pb")
             corruptFile.writeBytes(byteArrayOf(0x01, 0x02, 0x7F, 0x80.toByte(), 0x55))
             val corruptScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -362,39 +611,36 @@ class AutoSpotDataAndVmTest {
     }
 
     @Test
-    fun viewModelHandlesValidationDeduplicationOneShotSnackbarsAndProbes() = runBlocking {
+    fun viewModelHandlesValidationDeduplicationOneShotSnackbarsOverridesAndProbes() = runBlocking {
         withTimeout(5_000L) {
             val bridge = FakePlatformBridge()
-            val vm = AutoSpotViewModel(application, repository, bridge)
+            val vm = AutoSpotViewModel(application, repository, bridge, testDispatcher)
             val collectorJob = launch(Dispatchers.Unconfined) { vm.uiState.collect {} }
             try {
-                // Invalid custom vehicle inputs emit one-shot snackbars without saving
                 vm.addCustomVehicle("   ", "AA:BB:CC:DD:EE:FF", VehicleCategory.EV)
-                assertEquals("Enter a vehicle name", vm.snackbarMessages.first())
+                assertEquals("Enter a car name", vm.snackbarMessages.first())
 
                 vm.addCustomVehicle("My EV", "not-a-mac", VehicleCategory.EV)
-                assertTrue(vm.snackbarMessages.first().contains("valid Bluetooth MAC"))
+                assertTrue(vm.snackbarMessages.first().contains("valid Bluetooth address"))
                 assertTrue(repository.getAllVehiclesOnce().isEmpty())
 
-                // Add valid vehicle with lowercase/dash MAC
                 vm.addCustomVehicle("  Model Y  ", "aa-bb-cc-dd-ee-ff", VehicleCategory.SUV)
-                assertEquals("Saved vehicle profile: Model Y", vm.snackbarMessages.first())
+                assertEquals("Saved Model Y", vm.snackbarMessages.first())
 
-                // Queued message without an active collector is delivered once and not replayed
                 vm.showMessage("Queued across rotation")
                 assertEquals("Queued across rotation", vm.snackbarMessages.first())
 
-                // Customize rules & record a drive, then re-add same MAC -> preserves rules & session count
                 val existing = repository.getVehicleByMac("AA:BB:CC:DD:EE:FF")!!
                 vm.updateVehicle(existing.copy(gracePeriodSeconds = 45, customBatteryFloorPercent = 30))
-                assertEquals("Updated rules for Model Y", vm.snackbarMessages.first())
+                assertEquals("Saved settings for Model Y", vm.snackbarMessages.first())
 
+                val nowMs = System.currentTimeMillis()
                 val sessionId = repository.recordSession(
                     DriveSession(
                         vehicleMac = "AA:BB:CC:DD:EE:FF",
                         vehicleName = "Model Y",
-                        startedAt = 10_000L,
-                        endedAt = 20_000L,
+                        startedAt = nowMs - 300_000L,
+                        endedAt = nowMs,
                         durationSeconds = 300L,
                         mobileBytesDelta = 10_000L,
                         startBatteryPercent = 80,
@@ -405,15 +651,17 @@ class AutoSpotDataAndVmTest {
                 )
 
                 vm.addCustomVehicle("Model Y Renamed", "AA:BB:CC:DD:EE:FF", VehicleCategory.EV)
-                assertEquals("Updated existing vehicle: Model Y Renamed", vm.snackbarMessages.first())
+                assertEquals("Updated Model Y Renamed", vm.snackbarMessages.first())
                 val preserved = repository.getVehicleByMac("AA:BB:CC:DD:EE:FF")!!
                 assertEquals(45, preserved.gracePeriodSeconds)
                 assertEquals(30, preserved.customBatteryFloorPercent)
                 assertEquals(1, preserved.totalSessions)
                 assertEquals(VehicleCategory.EV, preserved.categoryEnum)
+                assertTrue(vm.uiState.first { it.hasTeslaVehicle }.hasTeslaVehicle)
+                assertNotNull(vm.uiState.first { it.todayStats != null }.todayStats)
 
-                // Re-enabling a disabled vehicle via paired device list preserves custom name & rules
                 vm.toggleVehicleEnabled(preserved, false)
+                assertFalse(vm.uiState.first { it.vehicles.singleOrNull()?.isEnabled == false }.vehicles.single().isEnabled)
                 vm.addVehicleFromPairedDevice(
                     PairedBluetoothDeviceInfo(
                         name = "Paired Name Ignored",
@@ -422,18 +670,16 @@ class AutoSpotDataAndVmTest {
                         suggestedCategory = VehicleCategory.TRUCK
                     )
                 )
-                assertEquals("Model Y Renamed is already configured", vm.snackbarMessages.first())
+                assertEquals("Model Y Renamed is already saved", vm.snackbarMessages.first())
                 assertTrue(repository.getVehicleByMac("AA:BB:CC:DD:EE:FF")!!.isEnabled)
 
-                // Missing BT permission blocks enabling monitoring
                 bridge.startCount = 0
                 bridge.btPermissionGranted = false
                 bridge.diagnostics = bridge.diagnostics.copy(bluetoothPermissionGranted = false)
                 vm.setMonitoringEnabled(true)
-                assertTrue(vm.snackbarMessages.first().contains("Grant Nearby Bluetooth permission"))
+                assertTrue(vm.snackbarMessages.first().contains("Allow Bluetooth permission"))
                 assertEquals(0, bridge.startCount)
 
-                // Grant BT permission -> SecurityException reverts preference; normal start succeeds
                 bridge.btPermissionGranted = true
                 bridge.diagnostics = bridge.diagnostics.copy(bluetoothPermissionGranted = true)
                 bridge.startFailure = SecurityException("revoked")
@@ -446,32 +692,34 @@ class AutoSpotDataAndVmTest {
                 assertEquals("Auto-start enabled", vm.snackbarMessages.first())
                 assertEquals(1, bridge.startCount)
 
-                // Cancel grace delegates cleanly
                 vm.cancelActiveGraceCountdown()
-                assertEquals("Auto-off countdown cancelled", vm.snackbarMessages.first())
+                assertEquals("Keeping hotspot on", vm.snackbarMessages.first())
                 assertEquals(1, bridge.cancelGraceCount)
 
-                // Manual self-test outcomes & stale tile clearing on refreshSystemState
+                vm.overrideGuardrailNow()
+                assertEquals("Turning hotspot on for this drive", vm.snackbarMessages.first())
+                assertEquals(1, bridge.overrideCount)
+
                 bridge.nextToggleResult = ToggleResult.Toggled(nowOn = true)
                 LiveAutomationBus.update { it.copy(isHotspotActive = true, hotspotObservedByTile = true) }
                 vm.runHotspotToggleTest(true)
                 assertEquals("Success: Hotspot switched ON via Quick Settings", vm.snackbarMessages.first())
+                assertTrue(preferencesStore.getSettingsOnce().qsSelfTestVerified)
                 val afterToggle = vm.uiState.first { !it.isSelfTestRunning }
                 assertTrue(afterToggle.live.isHotspotActive)
 
                 bridge.nextToggleResult = ToggleResult.AlreadyInDesiredState(isOn = true)
                 vm.runHotspotToggleTest(true)
-                assertEquals("Verified: Hotspot is already ON (no tap needed)", vm.snackbarMessages.first())
+                assertEquals("Verified: Hotspot is already ON", vm.snackbarMessages.first())
 
-                bridge.nextToggleResult = ToggleResult.WaitingForUnlock("Unlock Pixel first")
+                bridge.nextToggleResult = ToggleResult.WaitingForUnlock("Unlock phone first")
                 vm.runHotspotToggleTest(true)
-                assertEquals("Unlock Pixel first", vm.snackbarMessages.first())
+                assertEquals("Unlock phone first", vm.snackbarMessages.first())
 
                 bridge.nextToggleResult = ToggleResult.FallbackRequired("Tile missing")
                 vm.runHotspotToggleTest(true)
                 assertEquals("Tile missing", vm.snackbarMessages.first())
 
-                // When hotspot is turned off outside app and no active session, refresh clears stale tile state
                 bridge.diagnostics = bridge.diagnostics.copy(hotspotInterfaceActive = false)
                 LiveAutomationBus.update { it.copy(isHotspotActive = true, hotspotObservedByTile = true) }
                 vm.refreshSystemState()
@@ -479,19 +727,16 @@ class AutoSpotDataAndVmTest {
                 assertFalse(refreshed.live.isHotspotActive)
                 assertNull(refreshed.live.hotspotObservedByTile)
 
-                // Self-test throwing exception recovers cleanly without leaving spinner stuck
                 bridge.toggleException = IllegalStateException("SystemUI disconnected")
                 vm.runHotspotToggleTest(true)
                 assertTrue(vm.snackbarMessages.first().contains("SystemUI disconnected"))
                 assertFalse(vm.uiState.first { !it.isSelfTestRunning }.isSelfTestRunning)
 
-                // Setup checklist readiness tracking
-                vm.setCarWifiSavedConfirmed(true)
-                vm.setQsTilePositionedConfirmed(true)
+                // 4-step automatic setup readiness (no manual checkboxes needed)
                 val readyState = vm.uiState.first { it.isFullyReady }
-                assertEquals(5, readyState.setupCompletedSteps)
+                assertEquals(4, readyState.setupCompletedSteps)
+                assertEquals(4, readyState.setupTotalSteps)
 
-                // Remove vehicle clears GUARDRAIL_BLOCKED bus state while preserving history summary
                 LiveAutomationBus.update {
                     it.copy(
                         phase = AutomationPhase.GUARDRAIL_BLOCKED,
@@ -512,7 +757,7 @@ class AutoSpotDataAndVmTest {
                 assertEquals(300L, stateAfterDelete.historySummary.totalDurationSeconds)
 
                 vm.deleteSession(sessionId)
-                assertEquals("Drive session deleted", vm.snackbarMessages.first())
+                assertEquals("Drive deleted", vm.snackbarMessages.first())
                 assertEquals(0, vm.uiState.first { it.sessions.isEmpty() }.historySummary.totalDrives)
 
                 vm.clearAllSessions()
@@ -529,6 +774,7 @@ class AutoSpotDataAndVmTest {
         var startCount: Int = 0
         var stopCount: Int = 0
         var cancelGraceCount: Int = 0
+        var overrideCount: Int = 0
         var startFailure: Exception? = null
         var nextToggleResult: ToggleResult = ToggleResult.AlreadyInDesiredState(isOn = false)
         var toggleException: Exception? = null
@@ -567,6 +813,10 @@ class AutoSpotDataAndVmTest {
 
         override fun cancelGraceCountdown(context: Context) {
             cancelGraceCount++
+        }
+
+        override fun overrideGuardrail(context: Context) {
+            overrideCount++
         }
 
         override suspend fun requestHotspotToggle(desiredOn: Boolean, reason: String): ToggleResult {

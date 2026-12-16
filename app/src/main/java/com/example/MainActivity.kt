@@ -22,13 +22,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DirectionsCar
-import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.outlined.DirectionsCar
-import androidx.compose.material.icons.outlined.HealthAndSafety
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.WifiTethering
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -61,8 +59,8 @@ import com.example.system.PixelSystemProbes
 import com.example.ui.AutoSpotTab
 import com.example.ui.AutoSpotViewModel
 import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VehiclesScreen
 import com.example.ui.theme.AutoSpotTheme
 
@@ -96,7 +94,8 @@ private data class NavItemSpec(
 private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    var currentTab by rememberSaveable { mutableStateOf(AutoSpotTab.DASHBOARD) }
+    var currentTab by rememberSaveable { mutableStateOf(AutoSpotTab.HOME) }
+    var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
     var pendingEnableMonitoring by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val showFeedback: (String) -> Unit = viewModel::showMessage
@@ -142,32 +141,29 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
         }
     }
 
-    BackHandler(enabled = currentTab != AutoSpotTab.DASHBOARD) {
-        currentTab = AutoSpotTab.DASHBOARD
+    BackHandler(enabled = showSettingsScreen) {
+        showSettingsScreen = false
+    }
+
+    BackHandler(enabled = !showSettingsScreen && currentTab != AutoSpotTab.HOME) {
+        currentTab = AutoSpotTab.HOME
     }
 
     val navItems = remember {
         listOf(
             NavItemSpec(
-                tab = AutoSpotTab.DASHBOARD,
-                labelRes = R.string.nav_dashboard,
-                selectedIcon = Icons.Filled.WifiTethering,
-                unselectedIcon = Icons.Outlined.WifiTethering,
-                testTag = "nav_tab_dashboard"
+                tab = AutoSpotTab.HOME,
+                labelRes = R.string.nav_home,
+                selectedIcon = Icons.Filled.Home,
+                unselectedIcon = Icons.Outlined.Home,
+                testTag = "nav_tab_home"
             ),
             NavItemSpec(
-                tab = AutoSpotTab.VEHICLES,
-                labelRes = R.string.nav_vehicles,
+                tab = AutoSpotTab.CARS,
+                labelRes = R.string.nav_cars,
                 selectedIcon = Icons.Filled.DirectionsCar,
                 unselectedIcon = Icons.Outlined.DirectionsCar,
-                testTag = "nav_tab_vehicles"
-            ),
-            NavItemSpec(
-                tab = AutoSpotTab.DIAGNOSTICS,
-                labelRes = R.string.nav_diagnostics,
-                selectedIcon = Icons.Filled.HealthAndSafety,
-                unselectedIcon = Icons.Outlined.HealthAndSafety,
-                testTag = "nav_tab_diagnostics"
+                testTag = "nav_tab_cars"
             ),
             NavItemSpec(
                 tab = AutoSpotTab.HISTORY,
@@ -196,7 +192,7 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                 }
             },
             bottomBar = {
-                if (!useNavigationRail) {
+                if (!useNavigationRail && !showSettingsScreen) {
                     NavigationBar {
                         navItems.forEach { item ->
                             val selected = currentTab == item.tab
@@ -229,8 +225,7 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (useNavigationRail) {
-                    // innerPadding already applies safeDrawing insets around the Row
+                if (useNavigationRail && !showSettingsScreen) {
                     NavigationRail(
                         windowInsets = WindowInsets(0, 0, 0, 0),
                         modifier = Modifier.fillMaxHeight()
@@ -270,62 +265,66 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                         .fillMaxSize()
                         .widthIn(max = 760.dp)
 
-                    when (currentTab) {
-                        AutoSpotTab.DASHBOARD -> DashboardScreen(
+                    if (showSettingsScreen) {
+                        SettingsScreen(
                             state = state,
-                            onToggleMonitoring = { enabled ->
-                                if (enabled && state.diagnostics?.bluetoothPermissionGranted != true) {
-                                    pendingEnableMonitoring = true
-                                    requestCorePermissions()
-                                } else {
-                                    pendingEnableMonitoring = false
-                                    viewModel.setMonitoringEnabled(enabled)
-                                }
-                            },
-                            onCancelGrace = viewModel::cancelActiveGraceCountdown,
-                            onManualToggleHotspot = viewModel::runHotspotToggleTest,
-                            onOpenVehiclesSetup = { currentTab = AutoSpotTab.VEHICLES },
-                            onOpenDiagnostics = { currentTab = AutoSpotTab.DIAGNOSTICS },
-                            onUpdateBatteryFloor = viewModel::updateGlobalBatteryFloor,
-                            onUpdateChargingOverride = viewModel::updateOverrideWhenCharging,
-                            onUpdateAutoDisableOnDisconnect = viewModel::updateAutoDisableOnDisconnect,
-                            onUpdateMidDrivePause = viewModel::updatePauseMidDriveLowBattery,
-                            onShowMessage = showFeedback,
-                            modifier = contentModifier
-                        )
-
-                        AutoSpotTab.VEHICLES -> VehiclesScreen(
-                            state = state,
-                            onRequestPermissions = requestCorePermissions,
-                            onRefreshDevices = viewModel::refreshSystemState,
-                            onAddPairedDevice = viewModel::addVehicleFromPairedDevice,
-                            onAddCustomVehicle = viewModel::addCustomVehicle,
-                            onToggleVehicleEnabled = viewModel::toggleVehicleEnabled,
-                            onUpdateVehicle = viewModel::updateVehicle,
-                            onRemoveVehicle = viewModel::removeVehicle,
-                            onSetCarWifiConfirmed = viewModel::setCarWifiSavedConfirmed,
-                            onSetQsTileConfirmed = viewModel::setQsTilePositionedConfirmed,
-                            onShowMessage = showFeedback,
-                            modifier = contentModifier
-                        )
-
-                        AutoSpotTab.DIAGNOSTICS -> DiagnosticsScreen(
-                            state = state,
+                            onBack = { showSettingsScreen = false },
                             onRefresh = viewModel::refreshSystemState,
                             onRequestPermissions = requestCorePermissions,
                             onRunSelfTest = viewModel::runHotspotToggleTest,
                             onClearTrace = viewModel::clearTraceLog,
+                            onUpdateBatteryFloor = viewModel::updateGlobalBatteryFloor,
+                            onUpdateChargingOverride = viewModel::updateOverrideWhenCharging,
+                            onUpdateAutoDisableOnDisconnect = viewModel::updateAutoDisableOnDisconnect,
+                            onUpdateMidDrivePause = viewModel::updatePauseMidDriveLowBattery,
                             onToggleDynamicColor = viewModel::updateUseDynamicColor,
                             onShowMessage = showFeedback,
                             modifier = contentModifier
                         )
+                    } else {
+                        when (currentTab) {
+                            AutoSpotTab.HOME -> DashboardScreen(
+                                state = state,
+                                onToggleMonitoring = { enabled ->
+                                    if (enabled && state.diagnostics?.bluetoothPermissionGranted != true) {
+                                        pendingEnableMonitoring = true
+                                        requestCorePermissions()
+                                    } else {
+                                        pendingEnableMonitoring = false
+                                        viewModel.setMonitoringEnabled(enabled)
+                                    }
+                                },
+                                onCancelGrace = viewModel::cancelActiveGraceCountdown,
+                                onOverrideGuardrail = viewModel::overrideGuardrailNow,
+                                onManualToggleHotspot = viewModel::runHotspotToggleTest,
+                                onOpenVehiclesSetup = { currentTab = AutoSpotTab.CARS },
+                                onOpenHistory = { currentTab = AutoSpotTab.HISTORY },
+                                onOpenSettings = { showSettingsScreen = true },
+                                onShowMessage = showFeedback,
+                                modifier = contentModifier
+                            )
 
-                        AutoSpotTab.HISTORY -> HistoryScreen(
-                            state = state,
-                            onDeleteSession = viewModel::deleteSession,
-                            onClearAllSessions = viewModel::clearAllSessions,
-                            modifier = contentModifier
-                        )
+                            AutoSpotTab.CARS -> VehiclesScreen(
+                                state = state,
+                                onRequestPermissions = requestCorePermissions,
+                                onRefreshDevices = viewModel::refreshSystemState,
+                                onAddPairedDevice = viewModel::addVehicleFromPairedDevice,
+                                onAddCustomVehicle = viewModel::addCustomVehicle,
+                                onToggleVehicleEnabled = viewModel::toggleVehicleEnabled,
+                                onUpdateVehicle = viewModel::updateVehicle,
+                                onRemoveVehicle = viewModel::removeVehicle,
+                                onDismissTips = viewModel::dismissSetupBanner,
+                                onShowMessage = showFeedback,
+                                modifier = contentModifier
+                            )
+
+                            AutoSpotTab.HISTORY -> HistoryScreen(
+                                state = state,
+                                onDeleteSession = viewModel::deleteSession,
+                                onClearAllSessions = viewModel::clearAllSessions,
+                                modifier = contentModifier
+                            )
+                        }
                     }
                 }
             }

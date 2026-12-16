@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Three concentric hotspot signal arcs centered in the 66dp safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,42 A28,28 0 0,1 74,42"
+        android:strokeWidth="4.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M40,47 A20,20 0 0,1 68,47"
+        android:strokeWidth="4.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M46,52 A12,12 0 0,1 62,52"
+        android:strokeWidth="4.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+
+    <!-- Minimalist car silhouette with wheel cutouts (evenodd) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M28,67 C28,64.8 29.2,63.2 31.4,62.4 L37.5,56.8 C39.8,54.8 43.2,54 48,54 L59.5,54 C64.2,54 67.8,55.4 71.2,58.6 L76.6,60.2 C79.2,61 81,62.8 81,65.5 L81,69.5 C81,71.2 79.8,72.4 78,72.4 L75.2,72.4 A6.2,6.2 0 1,1 62.8,72.4 L44.2,72.4 A6.2,6.2 0 1,1 31.8,72.4 L30,72.4 C28.8,72.4 28,71.4 28,70 Z M38,67.2 A4.2,4.2 0 1,0 38,75.6 A4.2,4.2 0 1,0 38,67.2 Z M69,67.2 A4.2,4.2 0 1,0 69,75.6 A4.2,4.2 0 1,0 69,67.2 Z" />
+</vector>

@@ -1,34 +1,38 @@
 <resources>
     <string name="app_name">AutoSpot</string>
-    <string name="accessibility_service_label">AutoSpot Hotspot Engine</string>
-    <string name="accessibility_service_description">Strictly scoped to Android System UI (com.android.systemui). Reads and taps only the Quick Settings Hotspot tile when a configured vehicle Bluetooth audio/calls connection starts or ends. Never reads other apps, text, or personal data.</string>
+    <string name="accessibility_service_label">AutoSpot Hotspot Helper</string>
+    <string name="accessibility_service_description">Used only with Android Quick Settings to read and tap your Hotspot toggle when your car connects or disconnects. Never reads other apps, text, or personal data.</string>
     <string name="qs_tile_label">AutoSpot</string>
 
     <!-- Navigation -->
-    <string name="nav_dashboard">Dashboard</string>
-    <string name="nav_vehicles">Vehicles</string>
-    <string name="nav_diagnostics">Pixel Check</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_cars">Cars</string>
     <string name="nav_history">History</string>
+    <string name="nav_settings">Settings &amp; Health</string>
 
     <!-- Notification Channels -->
-    <string name="channel_monitor_name">Vehicle Monitor Status</string>
-    <string name="channel_monitor_desc">Ongoing status for active Bluetooth vehicle monitoring and live hotspot session telemetry.</string>
-    <string name="channel_alerts_name">Hotspot Action Alerts</string>
-    <string name="channel_alerts_desc">High-priority prompts when manual hotspot fallback or low-battery guardrail alerts occur.</string>
+    <string name="channel_idle_name">AutoSpot Ready</string>
+    <string name="channel_idle_desc">Quiet background readiness status while waiting for your car.</string>
+    <string name="channel_monitor_name">Active Drive Status</string>
+    <string name="channel_monitor_desc">Shows live hotspot status and the Keep Hotspot On countdown when you park.</string>
+    <string name="channel_alerts_name">Hotspot Prompts</string>
+    <string name="channel_alerts_desc">Silent prompts when phone unlock is required or battery protection pauses hotspot.</string>
 
     <!-- Common Actions -->
     <string name="action_open_hotspot_settings">Hotspot Settings</string>
     <string name="action_open_bluetooth_settings">Bluetooth Settings</string>
     <string name="action_open_app_info">Open App Info</string>
     <string name="action_open_accessibility">Accessibility Settings</string>
-    <string name="action_open_battery_settings">Battery Settings</string>
-    <string name="action_cancel_grace">Cancel Auto-Off</string>
-    <string name="action_keep_hotspot_on">Keep Hotspot ON</string>
-    <string name="action_stop_monitor">Pause Monitor</string>
-    <string name="action_toggle_hotspot_on">Turn Hotspot ON</string>
-    <string name="action_toggle_hotspot_off">Turn Hotspot OFF</string>
-    <string name="action_add_vehicle">Add Vehicle</string>
-    <string name="action_run_self_test">Run Live Self-Test</string>
+    <string name="action_open_battery_settings">Allow Unrestricted</string>
+    <string name="action_open_security_settings">Extend Unlock Settings</string>
+    <string name="action_cancel_grace">Keep Hotspot On</string>
+    <string name="action_keep_hotspot_on">Keep Hotspot On</string>
+    <string name="action_turn_on_anyway">Turn On Anyway</string>
+    <string name="action_stop_monitor">Pause Auto-Start</string>
+    <string name="action_toggle_hotspot_on">Turn Hotspot On</string>
+    <string name="action_toggle_hotspot_off">Turn Hotspot Off</string>
+    <string name="action_add_vehicle">Add Car</string>
+    <string name="action_run_self_test">Test Hotspot Toggle</string>
     <string name="action_clear_history">Clear History</string>
     <string name="action_save">Save</string>
     <string name="action_delete">Remove</string>
@@ -37,34 +41,34 @@
     <string name="action_grant_permission">Grant</string>
 
     <!-- Feedback & Plurals -->
-    <string name="settings_unavailable_fallback">Could not open %1$s on this device. Open Android Settings manually.</string>
+    <string name="settings_unavailable_fallback">Could not open %1$s on this phone. Open Android Settings manually.</string>
 
     <plurals name="watching_configured_vehicles">
-        <item quantity="one">Watching %d configured vehicle</item>
-        <item quantity="other">Watching %d configured vehicles</item>
+        <item quantity="one">Watching %d saved car</item>
+        <item quantity="other">Watching %d saved cars</item>
     </plurals>
     <plurals name="configured_vehicles_count">
-        <item quantity="one">%d Configured Vehicle</item>
-        <item quantity="other">%d Configured Vehicles</item>
+        <item quantity="one">%d Saved Car</item>
+        <item quantity="other">%d Saved Cars</item>
     </plurals>
     <plurals name="drive_sessions_logged">
-        <item quantity="one">%d drive session logged locally</item>
-        <item quantity="other">%d drive sessions logged locally</item>
+        <item quantity="one">%d drive logged on phone</item>
+        <item quantity="other">%d drives logged on phone</item>
     </plurals>
     <plurals name="automated_drives_count">
-        <item quantity="one">%d automated drive</item>
-        <item quantity="other">%d automated drives</item>
+        <item quantity="one">%d drive</item>
+        <item quantity="other">%d drives</item>
     </plurals>
 
-    <!-- Hero & Branding / Accessibility Content Descriptions -->
+    <!-- Branding & Accessibility Content Descriptions -->
     <string name="cd_ev_hero_artwork">Illustration of an electric vehicle connected to a wireless mobile hotspot</string>
     <string name="cd_hotspot_status_icon">Current Wi-Fi hotspot automation status</string>
-    <string name="cd_vehicle_icon">Configured vehicle profile</string>
-    <string name="cd_battery_icon">Pixel battery and charging guardrail status</string>
-    <string name="cd_diagnostic_status">System optimization check status</string>
-    <string name="cd_delete_session">Delete drive session record</string>
-    <string name="cd_edit_vehicle">Edit vehicle automation rules</string>
+    <string name="cd_vehicle_icon">Saved car profile</string>
+    <string name="cd_battery_icon">Phone battery protection status</string>
+    <string name="cd_diagnostic_status">System health check status</string>
+    <string name="cd_delete_session">Delete drive record</string>
+    <string name="cd_edit_vehicle">Edit car settings</string>
     <string name="cd_live_beacon">Hotspot is actively running</string>
-    <string name="cd_readiness_gauge">Pixel readiness score %1$d percent</string>
-    <string name="cd_toggle_checklist">Expand or collapse guided setup checklist</string>
+    <string name="cd_readiness_gauge">Setup readiness score %1$d percent</string>
+    <string name="cd_toggle_checklist">Expand or collapse setup checklist</string>
 </resources>

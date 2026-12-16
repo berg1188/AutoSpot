@@ -1,20 +1,20 @@
 <div align="center">
 
-<img src="app/src/main/res/drawable/ic_autospot_mark.png" alt="AutoSpot App Icon" width="104" />
+<img src="app/src/main/res/drawable/ic_autospot_mark.png" alt="AutoSpot App Icon" width="108" />
 
 # AutoSpot
 
 ### Walk up. Get in. Stay connected.
 
-**Effortless, hands-free Wi-Fi hotspot automation for modern Android phones and connected vehicles.**
+**Set-and-forget Wi-Fi hotspot automation for modern Android phones and connected vehicles.**
 
-[![Android](https://img.shields.io/badge/Android-7.0%2B%20(Optimized%20for%20Android%2015%E2%80%9316%2B)-006A6A?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
+[![Android](https://img.shields.io/badge/Android-7.0%2B%20(Optimized%20for%20Android%2014%E2%80%9317)-006A6A?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose%20%2B%20Material%203-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20On--Device%20%C2%B7%20Zero%20Tracking-0D7A52?style=for-the-badge)](#privacy--permissions)
 
 <br />
 
-<img src="app/src/main/res/drawable/img_ev_hotspot_hero_1797376231208.jpg" alt="AutoSpot Electric Vehicle Hotspot" width="100%" />
+<img src="app/src/main/res/drawable/img_autospot_hero.jpg" alt="AutoSpot Electric Vehicle Hotspot" width="100%" />
 
 </div>
 
@@ -22,9 +22,9 @@
 
 ## Why AutoSpot?
 
-Whether you drive a Tesla, Rivian, GM EV, or any Bluetooth-equipped vehicle, sharing your phone's cellular connection with your car shouldn't require fumbling through Quick Settings before every drive—or remembering to switch it off before it drains your battery.
+Whether you drive a Tesla, Rivian, GM EV, or any Bluetooth-equipped vehicle, sharing your phone's cellular connection with your car shouldn't mean toggling Quick Settings before every trip—or realizing hours later that your hotspot drained your battery.
 
-**AutoSpot** turns your Android phone into a set-and-forget vehicle hotspot companion. The moment your car connects for Bluetooth calls or media audio, AutoSpot brings your Wi-Fi hotspot online automatically. When you park and walk away, it waits out your custom grace timer and shuts the hotspot cleanly off—all while running **100% on-device with zero accounts, zero cloud servers, and zero location permissions**.
+**AutoSpot** is built as a calm, set-and-forget companion for everyday drivers. As soon as your car connects for Bluetooth calls or media audio, AutoSpot turns your Wi-Fi hotspot on automatically. When you park and walk away, it waits out your chosen auto-off delay and shuts the hotspot cleanly off—all while running **100% on-device with zero accounts, zero cloud servers, and zero location permissions**.
 
 ---
 
@@ -32,13 +32,13 @@ Whether you drive a Tesla, Rivian, GM EV, or any Bluetooth-equipped vehicle, sha
 
 | Feature | What You Get |
 | :--- | :--- |
-| **True Hands-Free Activation** | Detects active Bluetooth Hands-Free (HFP) & Media Audio (A2DP) connections—intentionally ignoring passive BLE "Phone Key" pings so walking past your parked car never triggers false activations. |
-| **Smart Battery & Charging Guardrails** | Protects your phone with a customizable battery floor (`10%–50%`). Plug into car USB or set your phone on the wireless charging pad and AutoSpot automatically overrides the floor. Includes optional mid-drive unplugged low-battery shutoff. |
-| **Multi-Vehicle Smart Profiles** | Manage multiple cars independently—each with its own disconnect grace period (`4s`, `10s`, `15s`, `30s`, or `60s`), charger-only mode, custom battery floor, and overnight quiet hours. |
-| **Idempotent Quick Settings Engine** | Built for unrooted Android 14–16+ devices. Verifies your real hotspot state via local network interfaces and Quick Settings tile state before tapping, preventing accidental desynced toggles, then dismisses the shade cleanly. |
-| **Optimization Audit & Live Self-Test** | Built-in **Pixel Check** verifies Bluetooth, Notifications, Accessibility binding, Unrestricted Battery/Doze status, and active SoftAP interfaces in real time—complete with an interactive **Test ON / Test OFF** trace console. |
-| **Live Telemetry, Quick Settings Tile & History** | Watch live session time, mobile data delta (`TrafficStats`), and battery impact from the dashboard or ongoing notification. Includes a native Android Quick Settings tile and filterable local Room drive history. |
-| **Modern Material 3 Design** | Supports Material You Dynamic Color on Android 12+, automatic light & dark themes, edge-to-edge visuals, and adaptive tablet/foldable layouts. |
+| **Calm 3-Tab Experience** | Clean **Home · Cars · History** navigation designed like an everyday appliance. Advanced system health, battery rules, and live troubleshooting live cleanly under **Settings & Health**. |
+| **Hands-Free Car Detection** | Watches active Bluetooth Calls (HFP) & Media Audio (A2DP) connections—filtering out passive BLE Phone Key pings so walking past your parked car never triggers false starts. |
+| **Extend Unlock (In-Pocket / Purse) Support** | If your phone isn't PIN-locked (e.g., paired with your car via Android **Extend Unlock → Trusted Devices**), AutoSpot briefly wakes the screen so hotspot starts hands-free even with your phone in a pocket or purse. |
+| **Daily & Per-Drive Hotspot Analytics** | Interactive **7D / 30D / All** daily bar chart showing estimated hotspot data used per day, day subtotals, and tap-to-expand drive breakdowns with **Download ↓ / Upload ↑** split, average rate (`MB/min`), active hotspot duration, and charging source. |
+| **Smart Battery Protection & One-Tap Override** | Protects your phone with a customizable battery limit (`10%–50%`), automatic bypass when plugged in or on a wireless charger, mid-drive low-battery pause, and a one-tap **Turn On Anyway** override when you need hotspot right now. |
+| **Quiet, Non-Intrusive Notifications** | Silent low-priority notifications stay out of your way when idle, offer a prominent **Keep Hotspot On** action during disconnect countdowns, and omit accidental one-tap pause buttons. |
+| **Safe On-Device Storage & Migrations** | Room SQLite (`MIGRATION_1_2`) + DataStore Preferences preserve your saved cars and drive logs across APK updates. |
 
 ---
 
@@ -66,10 +66,9 @@ if [ ! -f debug.keystore ]; then
     -dname "CN=Android Debug,O=Android,C=US"
 fi
 
-# Run unit & Robolectric tests
+# Prefetch Robolectric SDK jars, run unit & Robolectric Compose tests, and build the APK
+./gradlew :app:syncRobolectricSdkJars
 ./gradlew :app:testDebugUnitTest
-
-# Build the debug APK
 ./gradlew :app:assembleDebug
 ```
 
@@ -80,24 +79,24 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ---
 
-## 5-Step First-Time Setup
+## 4-Step First-Time Setup
 
-Launch AutoSpot and head to the **Vehicles** tab to complete the interactive setup checklist:
+Open AutoSpot and tap **Continue Setup** (or head to the **Cars** tab) to complete the 4 automatic checks:
 
-1. **Grant Nearby Bluetooth & Notification Access** — Enables instant car audio/calls detection and live session / grace countdown controls.
-2. **Select Your Vehicle(s)** — Pair your vehicle for Bluetooth Calls/Media in Android settings, then pick it inside AutoSpot's **Add Vehicle** sheet.
-3. **Save Hotspot on Your Car & Pin the Hotspot Tile** — Connect your car's Wi-Fi to your phone's hotspot once and place Android's **Hotspot** tile on **Page 1** of Quick Settings.
-   > [!TIP]
-   > **Tesla Owners:** Open your car's Wi-Fi settings for your phone's hotspot and check **"Remain connected in Drive"** so the car stays online as soon as you shift out of Park.
-4. **Unlock Restricted Settings & Enable AutoSpot Engine**
+1. **Allow Bluetooth & Notifications** — Lets AutoSpot detect your car's Bluetooth audio connection and show the **Keep Hotspot On** countdown when you park.
+2. **Pick Your Car** — Pair your car in Android Bluetooth settings, then select it inside AutoSpot's **Add a Car** sheet.
+3. **Enable Auto-Toggle Helper**
    > [!NOTE]
-   > On Android 13–16+, sideloaded apps require a quick one-time Restricted Settings confirmation before enabling Accessibility.
-   - Tap **1. App Info** inside AutoSpot (or open **Settings → Apps → AutoSpot**).
+   > On Android 13–17+, sideloaded apps require a quick one-time Restricted Settings confirmation before enabling Accessibility.
+   - Tap **1. App Info** (or open **Settings → Apps → AutoSpot**).
    - Tap the top-right **`⋮`** menu → **Allow restricted settings** and verify with your fingerprint or PIN.
-   - Return to AutoSpot, tap **2. Accessibility**, and turn ON **AutoSpot Hotspot Engine**.
-5. **Set Battery Usage to Unrestricted** — Prevents Adaptive Battery and Doze mode from delaying background Bluetooth wakes.
+   - Return to AutoSpot, tap **2. Accessibility**, and turn ON **AutoSpot Hotspot Helper**.
+4. **Allow Background Battery (1-Tap)** — Approves unrestricted background battery access so Android Doze doesn't delay car detection.
 
-Once configured, open the **Pixel Check** tab and tap **Test ON / Test OFF** to verify the hands-free engine end-to-end before your next drive.
+### Pro Tips for Effortless Everyday Drives
+- **Quick Settings Page 1:** Place Android's **Hotspot** tile on **Page 1** of Quick Settings so AutoSpot finds and toggles it immediately.
+- **Extend Unlock (Trusted Devices):** Pair your car under **Android Settings → Security → Extend Unlock → Trusted Devices** so hotspot starts seamlessly while your phone stays in a pocket or purse.
+- **Tesla Owners:** Open your Tesla's Wi-Fi settings for your phone's hotspot and check **"Remain connected in Drive"** so the car stays online as soon as you shift out of Park.
 
 ---
 
@@ -106,51 +105,55 @@ Once configured, open the **Pixel Check** tab and tap **Test ON / Test OFF** to 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │                   Jetpack Compose UI (Material 3 / Edge-to-Edge)           │
-│   Dashboard & Telemetry  │  Vehicles & Setup  │  Pixel Check  │  History   │
-└──────────────────────────┴──────────┬─────────┴───────────────┴────────────┘
-                                      ▼
-                       AutoSpotViewModel (StateFlow / MVVM)
-                         ┌────────────┴────────────┐
-                         ▼                         ▼
-┌────────────────────────────────────────┐ ┌─────────────────────────────────┐
-│         Android System Layer           │ │       100% On-Device Storage    │
-│ • VehicleMonitorForegroundService      │ │ • AutoSpotRepository            │
-│   (foregroundServiceType=connectedDev) │ │ • Room SQLite (KSP)             │
-│ • HotspotAccessibilityService          │ │   - VehicleProfile              │
-│   (scoped to com.android.systemui)     │ │   - DriveSession                │
-│ • AutoSpotTileService (Quick Settings) │ │ • DataStore Preferences         │
-│ • BluetoothConnectionReceiver & Boot   │ │   - GuardrailSettings           │
-│ • PixelSystemProbes (BT/Battery/SoftAP)│ └─────────────────────────────────┘
-└────────────────────────────────────────┘
+│       Home (Status)    │    Cars (Setup)    │   History (Daily & Drives)   │
+│                     └────── Secondary: Settings & Health ──────┘           │
+└───────────────────────────────────────┬────────────────────────────────────┘
+                                        ▼
+                        AutoSpotViewModel (StateFlow / MVVM)
+                          ┌─────────────┴─────────────┐
+                          ▼                           ▼
+┌──────────────────────────────────────────┐ ┌───────────────────────────────┐
+│           Android System Layer           │ │    100% On-Device Storage     │
+│ • VehicleMonitorForegroundService        │ │ • AutoSpotRepository          │
+│   & VehicleMonitorStateEngine            │ │ • DriveHistoryAnalytics       │
+│ • TrafficStatsDeltaTracker (RX/TX split) │ │ • Room SQLite (KSP, v2)       │
+│ • HotspotAccessibilityService            │ │   - VehicleProfile            │
+│   & HotspotTileMatcher (SystemUI-scoped) │ │   - DriveSession (MIGRATION)  │
+│ • AutoSpotTileService (Quick Settings)   │ │ • DataStore Preferences       │
+│ • BluetoothConnectionReceiver & Boot     │ │   - GuardrailSettings         │
+│ • PixelSystemProbes (BT/Battery/SoftAP)  │ └───────────────────────────────┘
+└──────────────────────────────────────────┘
 ```
 
 ### Smart State Verification (No Hidden APIs)
-Before interacting with Quick Settings, AutoSpot checks active local tethering interfaces (`ap0`, `wlan1`, `swlan0`, `softap`) using standard `NetworkInterface` APIs—avoiding blocked hidden-API reflection on Android 15–16+. When Quick Settings expands, AutoSpot also reads the tile's `isChecked`, `isSelected`, and `stateDescription` before tapping, skipping unnecessary clicks and falling back cleanly to a one-tap Hotspot Settings notification if lock-screen security blocks tile input.
+Before interacting with Quick Settings, AutoSpot inspects active local tethering interfaces (`ap0`, `wlan1`, `swlan0`, `softap`) using standard `NetworkInterface` APIs—avoiding blocked hidden-API reflection on modern Android versions. Both ON and OFF requests fast-path cleanly when the tethering interface confirms the desired state, preventing unnecessary Quick Settings shade expansions after you unlock later.
 
 ---
 
 ## Privacy & Permissions
 
-AutoSpot is **100% local and offline by design**. It declares **no `INTERNET` permission**, **no location permissions**, and **no storage permissions**—your vehicle list and drive history never leave your phone.
+AutoSpot is **100% local and offline by design**. It declares **no `INTERNET` permission**, **no location permissions**, and **no storage permissions**—your cars and drive logs never leave your phone.
 
 | Permission | Purpose |
 | :--- | :--- |
 | `BLUETOOTH_CONNECT` (`BLUETOOTH` on API ≤ 30) | Lists paired Bluetooth devices and detects active HFP/A2DP vehicle connections without requiring location access. |
-| `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_CONNECTED_DEVICE` | Keeps Bluetooth monitoring and disconnect grace countdowns reliable under Android 14–16+ background execution rules. |
+| `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_CONNECTED_DEVICE` | Keeps Bluetooth monitoring and disconnect auto-off timers reliable under Android 14–17 background execution rules. |
 | `BIND_ACCESSIBILITY_SERVICE` | Strictly scoped to `com.android.systemui` (`accessibility_service_config.xml`) to inspect and tap only the Quick Settings Hotspot tile. Never inspects other apps or user text. |
-| `POST_NOTIFICATIONS` | Shows live session status, the **Cancel Auto-Off** countdown action, and fallback prompts. |
+| `POST_NOTIFICATIONS` | Shows quiet drive status, the **Keep Hotspot On** countdown action, and optional unlock/override prompts. |
 | `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` | Checks local SoftAP tethering interface and cellular readiness. |
-| `RECEIVE_BOOT_COMPLETED` | Automatically re-arms vehicle monitoring after phone restarts when enabled. |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Enables a one-tap system dialog to exempt AutoSpot from Doze restrictions. |
+| `WAKE_LOCK` | Briefly wakes the screen when unlocked via Extend Unlock (Trusted Devices) so Quick Settings can expand hands-free; never wakes PIN-locked screens. |
+| `RECEIVE_BOOT_COMPLETED` | Automatically re-arms car detection after phone restarts when Auto-Start is enabled. |
 
 ---
 
 ## Tech Stack
 
 - **Kotlin & Jetpack Compose** with Material 3 Dynamic Color & custom bundled typography (`Space Grotesk`, `Plus Jakarta Sans`, `JetBrains Mono`)
-- **MVVM + Coroutines / `StateFlow`** reactive state architecture
-- **Room (KSP)** + **Jetpack DataStore Preferences** for fast local persistence
-- **JUnit 4 + Robolectric** automated unit test suite (`./gradlew :app:testDebugUnitTest`)
-- **GitHub Actions CI** (`.github/workflows/android-apk.yml`) automatically testing and building a downloadable debug APK on every push
+- **MVVM + Coroutines / `StateFlow`** reactive state architecture with off-main-thread system probes
+- **Room (KSP)** with explicit schema migrations (`MIGRATION_1_2`) + **Jetpack DataStore Preferences**
+- **JUnit 4 + Robolectric** automated unit & Compose UI test suite (`./gradlew :app:testDebugUnitTest`)
+- **GitHub Actions CI** (`.github/workflows/android-apk.yml`) with concurrency control, GCS mirror Robolectric jar caching, automated tests, and downloadable debug APK artifacts
 
 ---
 

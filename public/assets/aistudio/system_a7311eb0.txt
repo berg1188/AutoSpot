@@ -1,8 +1,0 @@
-2026-12-15T23:52:41.0700000Z Requested labels: ubuntu-latest
-2026-12-15T23:52:41.0700000Z Job defined at: berg1188/AutoSpot/.github/workflows/android-apk.yml@refs/heads/main
-2026-12-15T23:52:41.0700000Z Waiting for a runner to pick up this job...
-2026-12-15T23:52:41.0680000Z Evaluating build.if
-2026-12-15T23:52:41.0680000Z Evaluating: success()
-2026-12-15T23:52:41.0680000Z Result: true
-2026-12-15T23:52:41.3810000Z Job is waiting for a hosted runner to come online.
-2026-12-15T23:52:41.3810000Z Job is about to start running on the hosted runner: GitHub Actions 1000000001

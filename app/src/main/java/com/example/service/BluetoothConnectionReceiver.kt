@@ -1,6 +1,5 @@
 package com.example.service
 
-import android.annotation.SuppressLint
 import android.app.ForegroundServiceStartNotAllowedException
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
@@ -85,8 +84,6 @@ object BluetoothEventClassifier {
     fun isLikelyBleLink(transport: Int, deviceType: Int): Boolean {
         if (transport == BluetoothDevice.TRANSPORT_LE) return true
         if (deviceType == BluetoothDevice.DEVICE_TYPE_LE) return true
-        // Dual-mode vehicles (e.g., Tesla/Rivian Phone Key + Classic Audio) frequently ping over BLE
-        // without reporting TRANSPORT_BREDR on legacy broadcasts.
         if (deviceType == BluetoothDevice.DEVICE_TYPE_DUAL &&
             transport != BluetoothDevice.TRANSPORT_BREDR
         ) {
@@ -99,10 +96,14 @@ object BluetoothEventClassifier {
 class BluetoothConnectionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        // When the foreground service is already running, its own dynamic receiver handles
+        // this broadcast directly — skip here to prevent duplicate event delivery.
+        if (LiveAutomationBus.state.value.isMonitorRunning) return
+
         val action = intent.action ?: return
         if (!PixelSystemProbes.hasBluetoothConnectPermission(context)) return
 
-        val device = extractDevice(intent) ?: return
+        val device = PixelSystemProbes.extractBluetoothDevice(intent) ?: return
         val mac = BluetoothEventClassifier.normalizeMac(device.address) ?: return
         val profileState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
         val transport = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -110,7 +111,7 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
         } else {
             -1
         }
-        val deviceType = safeDeviceType(context, device)
+        val deviceType = PixelSystemProbes.safeDeviceType(context, device)
 
         val decision = BluetoothEventClassifier.classify(
             action = action,
@@ -123,7 +124,7 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
         val isConnectOrProbe = decision == BtEventDecision.AUDIO_CONNECT ||
             decision == BtEventDecision.ACL_PROBE
         val profileCode = BluetoothEventClassifier.profileForAction(action)
-        val deviceName = safeDeviceName(context, device)
+        val deviceName = PixelSystemProbes.safeDeviceName(context, device)
 
         val pendingResult: PendingResult? = goAsync()
         receiverScope.launch {
@@ -145,8 +146,6 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
 
                     val monitorRunning = LiveAutomationBus.state.value.isMonitorRunning
                     if (!isConnectOrProbe && !monitorRunning) {
-                        // Do not cold-start a foreground service solely to process a disconnect
-                        // when no monitor/session is currently running.
                         return@withTimeoutOrNull
                     }
 
@@ -204,37 +203,6 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                     isError = true
                 )
             }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun safeDeviceName(context: Context, device: BluetoothDevice): String? {
-        return try {
-            if (PixelSystemProbes.hasBluetoothConnectPermission(context)) device.name else null
-        } catch (_: SecurityException) {
-            null
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun safeDeviceType(context: Context, device: BluetoothDevice): Int {
-        return try {
-            if (PixelSystemProbes.hasBluetoothConnectPermission(context)) {
-                device.type
-            } else {
-                BluetoothDevice.DEVICE_TYPE_UNKNOWN
-            }
-        } catch (_: SecurityException) {
-            BluetoothDevice.DEVICE_TYPE_UNKNOWN
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun extractDevice(intent: Intent): BluetoothDevice? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-        } else {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
         }
     }
 

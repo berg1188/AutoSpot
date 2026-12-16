@@ -69,6 +69,32 @@ fun formatBytes(bytes: Long): String {
     }
 }
 
+fun formatShortBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    val kb = safe / 1024.0
+    val mb = kb / 1024.0
+    val gb = mb / 1024.0
+    return when {
+        gb >= 10.0 -> String.format(Locale.US, "%.1f GB", gb)
+        gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
+        mb >= 10.0 -> String.format(Locale.US, "%.0f MB", mb)
+        mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
+        kb >= 1.0 -> String.format(Locale.US, "%.0f KB", kb)
+        else -> "0 B"
+    }
+}
+
+fun formatDataRate(bytesPerMinute: Long): String {
+    val safe = bytesPerMinute.coerceAtLeast(0L)
+    if (safe == 0L) return "0 MB/min"
+    val kb = safe / 1024.0
+    val mb = kb / 1024.0
+    return when {
+        mb >= 1.0 -> String.format(Locale.US, "%.1f MB/min", mb)
+        else -> String.format(Locale.US, "%.0f KB/min", kb.coerceAtLeast(1.0))
+    }
+}
+
 fun formatBatteryPercent(percent: Int): String {
     return if (percent in 0..100) "$percent%" else "--%"
 }
@@ -77,6 +103,13 @@ fun formatSessionDate(timestampMs: Long): String {
     if (timestampMs <= 0L) return "Unknown time"
     val fmt = SimpleDateFormat("MMM d • h:mm a", Locale.getDefault())
     return fmt.format(Date(timestampMs))
+}
+
+fun formatTimeRange(startMs: Long, endMs: Long): String {
+    if (startMs <= 0L) return "Unknown time"
+    val fmt = SimpleDateFormat("h:mm a", Locale.getDefault())
+    val safeEnd = maxOf(startMs, endMs)
+    return "${fmt.format(Date(startMs))} – ${fmt.format(Date(safeEnd))}"
 }
 
 fun formatHourLabel(hour: Int): String {

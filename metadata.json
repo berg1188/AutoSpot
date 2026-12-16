@@ -1,6 +1,6 @@
 {
   "name": "AutoSpot",
-  "description": "Hands-free Pixel vehicle hotspot automation with smart battery guardrails, multi-vehicle Bluetooth profiles, Pixel optimization diagnostics, and live drive telemetry.",
+  "description": "Hands-free Android car hotspot automation with smart battery protection, Extend Unlock screen wake, daily and per-drive data analytics, and on-device privacy.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
