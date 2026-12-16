@@ -1,0 +1,44 @@
+﻿2026-12-15T23:53:25.4901422Z ##[debug]Evaluating condition for step: 'Post Set up JDK 17'
+2026-12-15T23:53:25.4905558Z ##[debug]Evaluating: always()
+2026-12-15T23:53:25.4905924Z ##[debug]Evaluating always:
+2026-12-15T23:53:25.4906759Z ##[debug]=> true
+2026-12-15T23:53:25.4907138Z ##[debug]Result: true
+2026-12-15T23:53:25.4907944Z ##[debug]Starting: Post Set up JDK 17
+2026-12-15T23:53:25.4934072Z ##[debug]Loading inputs
+2026-12-15T23:53:25.4941101Z ##[debug]Evaluating: job.status
+2026-12-15T23:53:25.4941380Z ##[debug]Evaluating Index:
+2026-12-15T23:53:25.4941617Z ##[debug]..Evaluating job:
+2026-12-15T23:53:25.4941859Z ##[debug]..=> Object
+2026-12-15T23:53:25.4942098Z ##[debug]..Evaluating String:
+2026-12-15T23:53:25.4942344Z ##[debug]..=> 'status'
+2026-12-15T23:53:25.4942625Z ##[debug]=> 'failure'
+2026-12-15T23:53:25.4942849Z ##[debug]Result: 'failure'
+2026-12-15T23:53:25.4944086Z ##[debug]Evaluating: (((github.server_url == 'https://github.com') && github.token) || '')
+2026-12-15T23:53:25.4944522Z ##[debug]Evaluating Or:
+2026-12-15T23:53:25.4944800Z ##[debug]..Evaluating And:
+2026-12-15T23:53:25.4945044Z ##[debug]....Evaluating Equal:
+2026-12-15T23:53:25.4945290Z ##[debug]......Evaluating Index:
+2026-12-15T23:53:25.4945536Z ##[debug]........Evaluating github:
+2026-12-15T23:53:25.4945785Z ##[debug]........=> Object
+2026-12-15T23:53:25.4946021Z ##[debug]........Evaluating String:
+2026-12-15T23:53:25.4946273Z ##[debug]........=> 'server_url'
+2026-12-15T23:53:25.4946713Z ##[debug]......=> 'https://github.com'
+2026-12-15T23:53:25.4946984Z ##[debug]......Evaluating String:
+2026-12-15T23:53:25.4947242Z ##[debug]......=> 'https://github.com'
+2026-12-15T23:53:25.4947497Z ##[debug]....=> true
+2026-12-15T23:53:25.4947719Z ##[debug]....Evaluating Index:
+2026-12-15T23:53:25.4947957Z ##[debug]......Evaluating github:
+2026-12-15T23:53:25.4948206Z ##[debug]......=> Object
+2026-12-15T23:53:25.4948432Z ##[debug]......Evaluating String:
+2026-12-15T23:53:25.4948667Z ##[debug]......=> 'token'
+2026-12-15T23:53:25.4950611Z ##[debug]....=> '***'
+2026-12-15T23:53:25.4952405Z ##[debug]..=> '***'
+2026-12-15T23:53:25.4954169Z ##[debug]=> '***'
+2026-12-15T23:53:25.4956156Z ##[debug]Expanded: ((('https://github.com' == 'https://github.com') && '***') || '')
+2026-12-15T23:53:25.4958384Z ##[debug]Result: '***'
+2026-12-15T23:53:25.4961538Z ##[debug]Loading env
+2026-12-15T23:53:25.4965622Z Post job cleanup.
+2026-12-15T23:53:25.5943105Z (node:2701) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-15T23:53:25.5943696Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-15T23:53:25.6008131Z ##[debug]Node Action run completed with exit code 0
+2026-12-15T23:53:25.6010515Z ##[debug]Finishing: Post Set up JDK 17

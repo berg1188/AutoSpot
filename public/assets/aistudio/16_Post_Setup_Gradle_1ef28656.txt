@@ -1,0 +1,91 @@
+﻿2026-12-15T23:53:24.7429919Z ##[debug]Evaluating condition for step: 'Post Setup Gradle'
+2026-12-15T23:53:24.7432330Z ##[debug]Evaluating: !cancelled()
+2026-12-15T23:53:24.7432825Z ##[debug]Evaluating Not:
+2026-12-15T23:53:24.7433501Z ##[debug]..Evaluating cancelled:
+2026-12-15T23:53:24.7434514Z ##[debug]..=> false
+2026-12-15T23:53:24.7434831Z ##[debug]=> true
+2026-12-15T23:53:24.7435642Z ##[debug]Expanded: !false
+2026-12-15T23:53:24.7435980Z ##[debug]Result: true
+2026-12-15T23:53:24.7436706Z ##[debug]Starting: Post Setup Gradle
+2026-12-15T23:53:24.7482816Z ##[debug]Loading inputs
+2026-12-15T23:53:24.7485856Z ##[debug]Evaluating: ((github.event.repository != null) && (github.ref_name != github.event.repository.default_branch))
+2026-12-15T23:53:24.7486355Z ##[debug]Evaluating And:
+2026-12-15T23:53:24.7486818Z ##[debug]..Evaluating NotEqual:
+2026-12-15T23:53:24.7487080Z ##[debug]....Evaluating Index:
+2026-12-15T23:53:24.7487331Z ##[debug]......Evaluating Index:
+2026-12-15T23:53:24.7487596Z ##[debug]........Evaluating github:
+2026-12-15T23:53:24.7487920Z ##[debug]........=> Object
+2026-12-15T23:53:24.7488184Z ##[debug]........Evaluating String:
+2026-12-15T23:53:24.7488456Z ##[debug]........=> 'event'
+2026-12-15T23:53:24.7488770Z ##[debug]......=> Object
+2026-12-15T23:53:24.7489013Z ##[debug]......Evaluating String:
+2026-12-15T23:53:24.7489277Z ##[debug]......=> 'repository'
+2026-12-15T23:53:24.7489521Z ##[debug]....=> Object
+2026-12-15T23:53:24.7489768Z ##[debug]....Evaluating Null:
+2026-12-15T23:53:24.7490007Z ##[debug]....=> null
+2026-12-15T23:53:24.7490272Z ##[debug]..=> true
+2026-12-15T23:53:24.7490514Z ##[debug]..Evaluating NotEqual:
+2026-12-15T23:53:24.7490758Z ##[debug]....Evaluating Index:
+2026-12-15T23:53:24.7491000Z ##[debug]......Evaluating github:
+2026-12-15T23:53:24.7491255Z ##[debug]......=> Object
+2026-12-15T23:53:24.7491492Z ##[debug]......Evaluating String:
+2026-12-15T23:53:24.7491736Z ##[debug]......=> 'ref_name'
+2026-12-15T23:53:24.7492010Z ##[debug]....=> 'main'
+2026-12-15T23:53:24.7492227Z ##[debug]....Evaluating Index:
+2026-12-15T23:53:24.7492468Z ##[debug]......Evaluating Index:
+2026-12-15T23:53:24.7492714Z ##[debug]........Evaluating Index:
+2026-12-15T23:53:24.7492980Z ##[debug]..........Evaluating github:
+2026-12-15T23:53:24.7493232Z ##[debug]..........=> Object
+2026-12-15T23:53:24.7493462Z ##[debug]..........Evaluating String:
+2026-12-15T23:53:24.7493716Z ##[debug]..........=> 'event'
+2026-12-15T23:53:24.7494064Z ##[debug]........=> Object
+2026-12-15T23:53:24.7494343Z ##[debug]........Evaluating String:
+2026-12-15T23:53:24.7494588Z ##[debug]........=> 'repository'
+2026-12-15T23:53:24.7494831Z ##[debug]......=> Object
+2026-12-15T23:53:24.7495060Z ##[debug]......Evaluating String:
+2026-12-15T23:53:24.7495322Z ##[debug]......=> 'default_branch'
+2026-12-15T23:53:24.7495587Z ##[debug]....=> 'main'
+2026-12-15T23:53:24.7495809Z ##[debug]..=> false
+2026-12-15T23:53:24.7496022Z ##[debug]=> false
+2026-12-15T23:53:24.7496346Z ##[debug]Expanded: ((Object != null) && ('main' != 'main'))
+2026-12-15T23:53:24.7497078Z ##[debug]Result: false
+2026-12-15T23:53:24.7513719Z ##[debug]Evaluating: toJSON(matrix)
+2026-12-15T23:53:24.7514002Z ##[debug]Evaluating toJSON:
+2026-12-15T23:53:24.7514245Z ##[debug]..Evaluating matrix:
+2026-12-15T23:53:24.7514512Z ##[debug]..=> null
+2026-12-15T23:53:24.7514756Z ##[debug]=> 'null'
+2026-12-15T23:53:24.7514976Z ##[debug]Result: 'null'
+2026-12-15T23:53:24.7515814Z ##[debug]Evaluating: github.token
+2026-12-15T23:53:24.7516068Z ##[debug]Evaluating Index:
+2026-12-15T23:53:24.7516321Z ##[debug]..Evaluating github:
+2026-12-15T23:53:24.7516702Z ##[debug]..=> Object
+2026-12-15T23:53:24.7516928Z ##[debug]..Evaluating String:
+2026-12-15T23:53:24.7517203Z ##[debug]..=> 'token'
+2026-12-15T23:53:24.7519201Z ##[debug]=> '***'
+2026-12-15T23:53:24.7521010Z ##[debug]Result: '***'
+2026-12-15T23:53:24.7523190Z ##[debug]Loading env
+2026-12-15T23:53:24.7527541Z Post job cleanup.
+2026-12-15T23:53:24.9268975Z In post-action step
+2026-12-15T23:53:24.9277598Z ::group::Stopping Gradle daemons
+2026-12-15T23:53:24.9277900Z ##[group]Stopping Gradle daemons
+2026-12-15T23:53:24.9278886Z Stopping Gradle daemons for /home/runner/.gradle/wrapper/dists/gradle-9.3.1-bin/23ovyewtku6u96viwx3xl3oks/gradle-9.3.1
+2026-12-15T23:53:24.9289258Z [command]/home/runner/.gradle/wrapper/dists/gradle-9.3.1-bin/23ovyewtku6u96viwx3xl3oks/gradle-9.3.1/bin/gradle --stop
+2026-12-15T23:53:25.3111118Z Initialized native services in: /home/runner/.gradle/native
+2026-12-15T23:53:25.3129241Z Initialized jansi services in: /home/runner/.gradle/native
+2026-12-15T23:53:25.4681364Z Stopping Daemon(s)
+2026-12-15T23:53:25.4683903Z Found daemon DaemonInfo{pid=2488, address=[d0f5cd49-1633-430c-9f1c-ef941f0ecef6 port:36969, addresses:[/127.0.0.1]], state=Idle, lastBusy=1797378789673, context=DefaultDaemonContext[uid=c39dc2e1-64dc-48c5-86ac-5e80516fd3fc,javaHome=/usr/lib/jvm/temurin-17-jdk-amd64,javaVersion=17,javaVendor=Eclipse Adoptium,daemonRegistryDir=/home/runner/.gradle/daemon,pid=2488,idleTimeout=10800000,priority=NORMAL,applyInstrumentationAgent=true,nativeServicesMode=ENABLED,daemonOpts=-Xmx4g,-Dfile.encoding=UTF-8,-Duser.country,-Duser.language=en,-Duser.variant]} however its context does not match the desired criteria.
+2026-12-15T23:53:25.4686304Z already seen
+2026-12-15T23:53:25.4687010Z   Looking for a different daemon...
+2026-12-15T23:53:25.4687530Z 1 Daemon stopped
+2026-12-15T23:53:25.4778110Z ::endgroup::
+2026-12-15T23:53:25.4778476Z ##[endgroup]
+2026-12-15T23:53:25.4786238Z Not performing cache-cleanup due to build failure
+2026-12-15T23:53:25.4787502Z ::group::Caching Gradle state
+2026-12-15T23:53:25.4787852Z ##[group]Caching Gradle state
+2026-12-15T23:53:25.4794470Z Cache hit occurred on the cache key gradle-home-v1|Linux-X64|build[e925f5cf137df0acc232d4b130de36c1]-5d613d9f5a58064ac1405d1d964500e34b51ec1c, not saving cache.
+2026-12-15T23:53:25.4814237Z ::endgroup::
+2026-12-15T23:53:25.4814559Z ##[endgroup]
+2026-12-15T23:53:25.4815039Z Generating Job Summary
+2026-12-15T23:53:25.4815777Z Completed post-action step
+2026-12-15T23:53:25.4868859Z ##[debug]Node Action run completed with exit code 0
+2026-12-15T23:53:25.4895252Z ##[debug]Finishing: Post Setup Gradle

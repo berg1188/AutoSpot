@@ -1,0 +1,14 @@
+﻿2026-12-15T23:53:25.7541241Z ##[debug]Starting: Complete job
+2026-12-15T23:53:25.7543001Z Uploading runner diagnostic logs
+2026-12-15T23:53:25.7552770Z ##[debug]Starting diagnostic file upload.
+2026-12-15T23:53:25.7553086Z ##[debug]Setting up diagnostic log folders.
+2026-12-15T23:53:25.7554752Z ##[debug]Creating diagnostic log files folder.
+2026-12-15T23:53:25.7561808Z ##[debug]Copying 1 worker diagnostic logs.
+2026-12-15T23:53:25.7570377Z ##[debug]Copying 1 runner diagnostic logs.
+2026-12-15T23:53:25.7571185Z ##[debug]Zipping diagnostic files.
+2026-12-15T23:53:25.7634267Z ##[debug]Uploading diagnostic metadata file.
+2026-12-15T23:53:25.7651889Z ##[debug]Diagnostic file upload complete.
+2026-12-15T23:53:25.7652425Z Completed runner diagnostic log upload
+2026-12-15T23:53:25.7652691Z Cleaning up orphan processes
+2026-12-15T23:53:25.7905004Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-java@v4, gradle/actions/setup-gradle@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+2026-12-15T23:53:25.7907235Z ##[debug]Finishing: Complete job

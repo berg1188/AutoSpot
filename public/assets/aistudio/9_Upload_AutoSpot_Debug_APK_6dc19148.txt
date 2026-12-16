@@ -1,0 +1,5 @@
+﻿2026-12-15T23:53:24.7407158Z ##[debug]Evaluating condition for step: 'Upload AutoSpot Debug APK'
+2026-12-15T23:53:24.7408295Z ##[debug]Evaluating: success()
+2026-12-15T23:53:24.7408645Z ##[debug]Evaluating success:
+2026-12-15T23:53:24.7409003Z ##[debug]=> false
+2026-12-15T23:53:24.7409314Z ##[debug]Result: false

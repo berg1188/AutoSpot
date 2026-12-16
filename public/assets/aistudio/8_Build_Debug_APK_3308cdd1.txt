@@ -1,0 +1,5 @@
+﻿2026-12-15T23:53:24.7399677Z ##[debug]Evaluating condition for step: 'Build Debug APK'
+2026-12-15T23:53:24.7401261Z ##[debug]Evaluating: success()
+2026-12-15T23:53:24.7401621Z ##[debug]Evaluating success:
+2026-12-15T23:53:24.7402004Z ##[debug]=> false
+2026-12-15T23:53:24.7402335Z ##[debug]Result: false
