@@ -65,6 +65,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.util.Calendar
 import java.util.TimeZone
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -776,6 +777,141 @@ class AutoSpotDataAndVmTest {
             }
         }
     }
+
+    @Test
+    fun billingCycleSummaryHandlesCalendarMonthMidMonthRolloverAndFebClamping() {
+        val utc = TimeZone.getTimeZone("UTC")
+        fun utcMs(year: Int, monthZeroBased: Int, day: Int, hour: Int = 12): Long {
+            return Calendar.getInstance(utc).apply {
+                clear()
+                this.timeZone = utc
+                set(year, monthZeroBased, day, hour, 0, 0)
+            }.timeInMillis
+        }
+
+        // 1) Day-1 calendar month + previous month rollup
+        val decSessions = listOf(
+            sampleSession(id = 1L, startedAt = utcMs(2026, Calendar.DECEMBER, 1, 8), bytes = 1_000L, hotspotSec = 60L),
+            sampleSession(id = 2L, startedAt = utcMs(2026, Calendar.DECEMBER, 19, 10), bytes = 2_500L, hotspotSec = 120L),
+            sampleSession(id = 3L, startedAt = utcMs(2026, Calendar.NOVEMBER, 15, 9), bytes = 4_000L, hotspotSec = 180L),
+            sampleSession(id = 4L, startedAt = utcMs(2026, Calendar.OCTOBER, 20, 9), bytes = 9_000L, hotspotSec = 300L)
+        )
+        val calSummary = DriveHistoryAnalytics.computeBillingCycleSummary(
+            sessions = decSessions,
+            cycleStartDay = 1,
+            nowEpochMs = utcMs(2026, Calendar.DECEMBER, 19),
+            timeZone = utc
+        )
+        assertEquals("Dec 1 – Dec 31", calSummary.cycleLabel)
+        assertEquals(3_500L, calSummary.totalBytes)
+        assertEquals(2, calSummary.driveCount)
+        assertEquals(180L, calSummary.hotspotActiveSeconds)
+        assertEquals(4_000L, calSummary.previousCycleBytes)
+        assertEquals(1, calSummary.previousCycleDriveCount)
+        assertEquals(19, calSummary.daysElapsed)
+        assertEquals(31, calSummary.totalDaysInCycle)
+        assertEquals(13, calSummary.daysRemaining)
+
+        // 2) Mid-month reset (day 15): on/after 15th rolls over year (Dec 15 – Jan 14)
+        val rolloverSessions = listOf(
+            sampleSession(id = 5L, startedAt = utcMs(2026, Calendar.DECEMBER, 14, 23), bytes = 500L),
+            sampleSession(id = 6L, startedAt = utcMs(2026, Calendar.DECEMBER, 15, 0), bytes = 1_200L),
+            sampleSession(id = 7L, startedAt = utcMs(2027, Calendar.JANUARY, 10, 9), bytes = 800L)
+        )
+        val midAfter = DriveHistoryAnalytics.computeBillingCycleSummary(
+            sessions = rolloverSessions,
+            cycleStartDay = 15,
+            nowEpochMs = utcMs(2026, Calendar.DECEMBER, 20),
+            timeZone = utc
+        )
+        assertEquals("Dec 15 – Jan 14", midAfter.cycleLabel)
+        assertEquals(2_000L, midAfter.totalBytes)
+        assertEquals(2, midAfter.driveCount)
+        assertEquals(500L, midAfter.previousCycleBytes)
+        assertEquals(1, midAfter.previousCycleDriveCount)
+
+        // 3) Mid-month reset (day 15): before 15th uses previous month's 15th
+        val midBefore = DriveHistoryAnalytics.computeBillingCycleSummary(
+            sessions = rolloverSessions,
+            cycleStartDay = 15,
+            nowEpochMs = utcMs(2027, Calendar.JANUARY, 10),
+            timeZone = utc
+        )
+        assertEquals("Dec 15 – Jan 14", midBefore.cycleLabel)
+        assertEquals(2_000L, midBefore.totalBytes)
+        assertEquals(5, midBefore.daysRemaining)
+
+        // 4) Reset day 31 clamps to Feb 28 in non-leap year 2026
+        val feb2026 = DriveHistoryAnalytics.computeBillingCycleSummary(
+            sessions = emptyList(),
+            cycleStartDay = 31,
+            nowEpochMs = utcMs(2026, Calendar.FEBRUARY, 10),
+            timeZone = utc
+        )
+        assertEquals("Jan 31 – Feb 27", feb2026.cycleLabel)
+        assertEquals(28, feb2026.totalDaysInCycle)
+
+        // 5) Reset day 31 clamps to Feb 29 in leap year 2028
+        val feb2028 = DriveHistoryAnalytics.computeBillingCycleSummary(
+            sessions = emptyList(),
+            cycleStartDay = 31,
+            nowEpochMs = utcMs(2028, Calendar.FEBRUARY, 29),
+            timeZone = utc
+        )
+        assertEquals("Feb 29 – Mar 30", feb2028.cycleLabel)
+        assertEquals(31, feb2028.totalDaysInCycle)
+    }
+
+    @Test
+    fun monthlyTrackerPreferencesPersistAndClampAndViewModelEmitsSnackbar() = runBlocking {
+        withTimeout(5_000L) {
+            preferencesStore.setMonthlyTrackerConfig(cycleStartDay = 0, budgetGb = -5)
+            var saved = preferencesStore.getSettingsOnce()
+            assertEquals(1, saved.billingCycleStartDay)
+            assertEquals(0, saved.monthlyDataBudgetGb)
+
+            preferencesStore.setMonthlyTrackerConfig(cycleStartDay = 42, budgetGb = 999)
+            saved = preferencesStore.getSettingsOnce()
+            assertEquals(31, saved.billingCycleStartDay)
+            assertEquals(500, saved.monthlyDataBudgetGb)
+
+            val bridge = FakePlatformBridge()
+            val vm = AutoSpotViewModel(application, repository, bridge, testDispatcher)
+            val collectorJob = launch(testDispatcher) { vm.uiState.collect {} }
+            try {
+                vm.updateMonthlyTrackerConfig(cycleStartDay = 15, budgetGb = 15)
+                assertEquals("Updated monthly tracker", vm.snackbarMessages.first())
+                val updated = vm.uiState.first {
+                    it.settings.billingCycleStartDay == 15 && it.settings.monthlyDataBudgetGb == 15
+                }
+                assertEquals(15, updated.settings.billingCycleStartDay)
+                assertEquals(15, updated.settings.monthlyDataBudgetGb)
+            } finally {
+                collectorJob.cancel()
+                vm.viewModelScope.cancel()
+            }
+        }
+    }
+
+    private fun sampleSession(
+        id: Long,
+        startedAt: Long,
+        bytes: Long,
+        hotspotSec: Long = 60L
+    ) = DriveSession(
+        id = id,
+        vehicleMac = "AA:BB:CC:DD:EE:FF",
+        vehicleName = "Model Y",
+        startedAt = startedAt,
+        endedAt = startedAt + hotspotSec * 1_000L,
+        durationSeconds = hotspotSec,
+        mobileBytesDelta = bytes,
+        startBatteryPercent = 80,
+        endBatteryPercent = 79,
+        wasCharging = false,
+        hotspotAutoToggled = true,
+        hotspotActiveSeconds = hotspotSec
+    )
 
     private class FakePlatformBridge : AutoSpotPlatformBridge {
         var btPermissionGranted: Boolean = true

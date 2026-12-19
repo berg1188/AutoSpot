@@ -29,8 +29,10 @@ android {
     applicationId = "com.aistudio.autospot.kxrvqp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val autospotVersionCode = (findProperty("autospotVersionCode") as? String)?.toIntOrNull()?.coerceAtLeast(1) ?: 2
+    val autospotVersionName = (findProperty("autospotVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.1.0"
+    versionCode = autospotVersionCode
+    versionName = autospotVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

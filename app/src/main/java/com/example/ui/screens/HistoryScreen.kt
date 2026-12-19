@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -38,10 +39,12 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PauseCircleOutline
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -49,6 +52,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,6 +61,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,8 +80,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.GuardrailSettings
 import com.example.data.model.DriveSession
 import com.example.data.model.SessionEndReason
+import com.example.data.repository.BillingCycleSummary
 import com.example.data.repository.DailyChartBar
 import com.example.data.repository.DriveHistoryAnalytics
 import com.example.data.repository.HistoryTimeRange
@@ -91,6 +98,7 @@ import com.example.ui.components.formatTimeRange
 import com.example.ui.theme.LocalAutoSpotColors
 import com.example.ui.theme.TelemetryMediumStyle
 import com.example.ui.theme.TelemetrySmallStyle
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -98,6 +106,7 @@ fun HistoryScreen(
     state: AutoSpotUiState,
     onDeleteSession: (Long) -> Unit,
     onClearAllSessions: () -> Unit,
+    onUpdateMonthlyTracker: (Int, Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalAutoSpotColors.current
@@ -105,6 +114,7 @@ fun HistoryScreen(
     var userSelectedRange by rememberSaveable { mutableStateOf<HistoryTimeRange?>(null) }
     var selectedDayKey by rememberSaveable { mutableStateOf<Long?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
+    var showMonthlyTrackerDialog by remember { mutableStateOf(false) }
 
     val vehicleNames by remember(state.sessions) {
         derivedStateOf {
@@ -133,6 +143,15 @@ fun HistoryScreen(
             } else {
                 state.sessions.filter { it.vehicleName == effectiveVehicleFilter }
             }
+        }
+    }
+
+    val monthlyCycleSummary by remember(state.sessions, state.settings.billingCycleStartDay) {
+        derivedStateOf {
+            DriveHistoryAnalytics.computeBillingCycleSummary(
+                sessions = state.sessions,
+                cycleStartDay = state.settings.billingCycleStartDay
+            )
         }
     }
 
@@ -233,6 +252,17 @@ fun HistoryScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Informational Monthly Hotspot Data Tracker (never cuts off or limits hotspot)
+        if (state.sessions.isNotEmpty()) {
+            item(key = "history_monthly_tracker") {
+                MonthlyCycleCard(
+                    summary = monthlyCycleSummary,
+                    monthlyBudgetGb = state.settings.monthlyDataBudgetGb,
+                    onEditClick = { showMonthlyTrackerDialog = true }
+                )
             }
         }
 
@@ -466,6 +496,286 @@ fun HistoryScreen(
             }
         )
     }
+
+    if (showMonthlyTrackerDialog) {
+        MonthlyTrackerDialog(
+            initialCycleStartDay = state.settings.billingCycleStartDay,
+            initialBudgetGb = state.settings.monthlyDataBudgetGb,
+            onDismiss = { showMonthlyTrackerDialog = false },
+            onSave = { day, budgetGb ->
+                onUpdateMonthlyTracker(day, budgetGb)
+                showMonthlyTrackerDialog = false
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MonthlyCycleCard(
+    summary: BillingCycleSummary,
+    monthlyBudgetGb: Int,
+    onEditClick: () -> Unit
+) {
+    val semantic = LocalAutoSpotColors.current
+    val title = if (summary.cycleStartDay == 1) "This Month" else "This Billing Cycle"
+    val daysPill = if (summary.daysRemaining == 1) "Resets tomorrow" else "${summary.daysRemaining}d left"
+
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("monthly_tracker_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = summary.cycleLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onEditClick,
+                    modifier = Modifier.testTag("edit_monthly_tracker_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "Edit monthly tracker",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = formatBytes(summary.totalBytes),
+                    style = TelemetryMediumStyle,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                StatusPill(
+                    label = daysPill,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer
+                )
+            }
+
+            if (monthlyBudgetGb > 0) {
+                val budgetBytes = monthlyBudgetGb.toLong() * 1_073_741_824L
+                val ratio = summary.totalBytes.toDouble() / budgetBytes.toDouble()
+                val fraction = ratio.toFloat().coerceIn(0f, 1f)
+                val percent = (ratio * 100.0).roundToInt()
+                val barColor = if (fraction >= 0.8f) semantic.warning else MaterialTheme.colorScheme.primary
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        color = barColor,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(100.dp))
+                            .testTag("monthly_budget_progress")
+                    )
+                    Text(
+                        text = "${formatShortBytes(summary.totalBytes)} of $monthlyBudgetGb GB reference (${percent}%) · Tracking only",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "${summary.driveCount} ${if (summary.driveCount == 1) "drive" else "drives"}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "${formatDuration(summary.hotspotActiveSeconds)} active",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (summary.previousCycleDriveCount > 0) {
+                    Text(
+                        text = "Last cycle: ${formatShortBytes(summary.previousCycleBytes)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MonthlyTrackerDialog(
+    initialCycleStartDay: Int,
+    initialBudgetGb: Int,
+    onDismiss: () -> Unit,
+    onSave: (cycleStartDay: Int, budgetGb: Int) -> Unit
+) {
+    var cycleDay by rememberSaveable {
+        mutableIntStateOf(
+            initialCycleStartDay.coerceIn(
+                GuardrailSettings.MIN_BILLING_CYCLE_DAY,
+                GuardrailSettings.MAX_BILLING_CYCLE_DAY
+            )
+        )
+    }
+    var budgetGb by rememberSaveable {
+        mutableIntStateOf(
+            initialBudgetGb.coerceIn(
+                GuardrailSettings.MIN_MONTHLY_DATA_BUDGET_GB,
+                GuardrailSettings.MAX_MONTHLY_DATA_BUDGET_GB
+            )
+        )
+    }
+    val budgetPresets = remember { listOf(0, 5, 15, 30, 50, 100) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("monthly_tracker_dialog"),
+        title = { Text("Monthly Hotspot Tracker") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Billing cycle reset day",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        IconButton(
+                            onClick = {
+                                cycleDay = (cycleDay - 1).coerceAtLeast(GuardrailSettings.MIN_BILLING_CYCLE_DAY)
+                            },
+                            enabled = cycleDay > GuardrailSettings.MIN_BILLING_CYCLE_DAY,
+                            modifier = Modifier.testTag("cycle_day_minus")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Remove,
+                                contentDescription = "Previous day"
+                            )
+                        }
+                        Text(
+                            text = "Day $cycleDay",
+                            style = TelemetrySmallStyle,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                cycleDay = (cycleDay + 1).coerceAtMost(GuardrailSettings.MAX_BILLING_CYCLE_DAY)
+                            },
+                            enabled = cycleDay < GuardrailSettings.MAX_BILLING_CYCLE_DAY,
+                            modifier = Modifier.testTag("cycle_day_plus")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Next day"
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = cycleDay == 1,
+                            onClick = { cycleDay = 1 },
+                            label = { Text("1st") },
+                            modifier = Modifier.testTag("cycle_day_preset_1")
+                        )
+                        FilterChip(
+                            selected = cycleDay == 15,
+                            onClick = { cycleDay = 15 },
+                            label = { Text("15th") },
+                            modifier = Modifier.testTag("cycle_day_preset_15")
+                        )
+                    }
+                    Text(
+                        text = "Day of the month your mobile plan resets.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Optional monthly reference",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        budgetPresets.forEach { preset ->
+                            FilterChip(
+                                selected = budgetGb == preset,
+                                onClick = { budgetGb = preset },
+                                label = { Text(if (preset == 0) "None" else "$preset GB") },
+                                modifier = Modifier.testTag("budget_preset_$preset")
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Optional visual target only — AutoSpot never turns off or limits your hotspot.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(cycleDay, budgetGb) },
+                modifier = Modifier.testTag("save_monthly_tracker_button")
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

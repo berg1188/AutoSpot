@@ -324,6 +324,7 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                                 state = state,
                                 onDeleteSession = viewModel::deleteSession,
                                 onClearAllSessions = viewModel::clearAllSessions,
+                                onUpdateMonthlyTracker = viewModel::updateMonthlyTrackerConfig,
                                 modifier = contentModifier
                             )
                         }

@@ -504,6 +504,9 @@ class ExampleRobolectricTest {
             composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("self_test_on_button"))
             composeRule.onNodeWithTag("self_test_on_button").performClick()
             assertEquals(1, selfTestRuns)
+
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("settings_version_footer"))
+            composeRule.onNodeWithTag("settings_version_footer").assertIsDisplayed()
         }
     }
 
@@ -614,6 +617,78 @@ class ExampleRobolectricTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("confirm_clear_history_button").assertIsDisplayed().performClick()
             assertTrue(clearedAll)
+        }
+    }
+
+    @Test
+    fun monthlyTrackerCardAndDialogConfigureCycleDayAndOptionalReference() {
+        val nowMs = System.currentTimeMillis()
+        val session = DriveSession(
+            id = 10L,
+            vehicleMac = "AA:BB:CC:DD:EE:01",
+            vehicleName = "Model 3",
+            startedAt = nowMs - 600_000L,
+            endedAt = nowMs,
+            durationSeconds = 600L,
+            mobileBytesDelta = 3L * 1_073_741_824L,
+            startBatteryPercent = 80,
+            endBatteryPercent = 78,
+            wasCharging = false,
+            hotspotAutoToggled = true,
+            hotspotActiveSeconds = 600L
+        )
+        val stateHolder = mutableStateOf(
+            AutoSpotUiState(
+                sessions = listOf(session),
+                settings = GuardrailSettings(billingCycleStartDay = 1, monthlyDataBudgetGb = 0)
+            )
+        )
+        var savedCycleDay: Int? = null
+        var savedBudgetGb: Int? = null
+
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    val uiState by stateHolder
+                    AutoSpotTheme(dynamicColor = false) {
+                        HistoryScreen(
+                            state = uiState,
+                            onDeleteSession = {},
+                            onClearAllSessions = {},
+                            onUpdateMonthlyTracker = { day, gb ->
+                                savedCycleDay = day
+                                savedBudgetGb = gb
+                            }
+                        )
+                    }
+                }
+            }
+
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("monthly_tracker_card").assertIsDisplayed()
+            composeRule.onNodeWithTag("monthly_budget_progress").assertDoesNotExist()
+            composeRule.onNodeWithText("This Month").assertIsDisplayed()
+
+            composeRule.onNodeWithTag("edit_monthly_tracker_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("monthly_tracker_dialog").assertIsDisplayed()
+            composeRule.onNodeWithTag("cycle_day_preset_15").performClick()
+            composeRule.onNodeWithTag("budget_preset_15").performClick()
+            composeRule.onNodeWithTag("save_monthly_tracker_button").performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(15, savedCycleDay)
+            assertEquals(15, savedBudgetGb)
+
+            scenario.onActivity {
+                stateHolder.value = stateHolder.value.copy(
+                    settings = GuardrailSettings(billingCycleStartDay = 15, monthlyDataBudgetGb = 15)
+                )
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("This Billing Cycle").assertIsDisplayed()
+            composeRule.onNodeWithTag("monthly_budget_progress").assertIsDisplayed()
+            composeRule.onNodeWithText("Tracking only", substring = true).assertIsDisplayed()
         }
     }
 

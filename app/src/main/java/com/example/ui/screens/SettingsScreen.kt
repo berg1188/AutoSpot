@@ -82,8 +82,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.service.TraceEntry
 import com.example.system.PixelSystemProbes
@@ -896,6 +898,19 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        item(key = "settings_version_footer") {
+            Text(
+                text = "AutoSpot v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) · 100% On-Device",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .testTag("settings_version_footer")
+            )
         }
     }
 }

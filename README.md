@@ -36,9 +36,11 @@ Whether you drive a Tesla, Rivian, GM EV, or any Bluetooth-equipped vehicle, sha
 | **Hands-Free Car Detection** | Watches active Bluetooth Calls (HFP) & Media Audio (A2DP) connections—filtering out passive BLE Phone Key pings so walking past your parked car never triggers false starts. |
 | **Extend Unlock (In-Pocket / Purse) Support** | If your phone isn't PIN-locked (e.g., paired with your car via Android **Extend Unlock → Trusted Devices**), AutoSpot briefly wakes the screen so hotspot starts hands-free even with your phone in a pocket or purse. |
 | **Daily & Per-Drive Hotspot Analytics** | Interactive **7D / 30D / All** daily bar chart showing estimated hotspot data used per day, day subtotals, and tap-to-expand drive breakdowns with **Download ↓ / Upload ↑** split, average rate (`MB/min`), active hotspot duration, and charging source. |
+| **Monthly Hotspot Data Tracker** | Tracks total hotspot data for your calendar month or custom billing cycle reset day (with previous-cycle comparison and an optional visual GB reference bar—**tracking only**, never cuts off or limits your hotspot). |
 | **Smart Battery Protection & One-Tap Override** | Protects your phone with a customizable battery limit (`10%–50%`), automatic bypass when plugged in or on a wireless charger, mid-drive low-battery pause, and a one-tap **Turn On Anyway** override when you need hotspot right now. |
 | **Quiet, Non-Intrusive Notifications** | Silent low-priority notifications stay out of your way when idle, offer a prominent **Keep Hotspot On** action during disconnect countdowns, and omit accidental one-tap pause buttons. |
 | **Pause for This Drive** | Turn Hotspot off from **Home**, the active notification, the **AutoSpot** Quick Tile, or Android's own Hotspot tile—AutoSpot keeps it off for the rest of the drive, pauses data/time tracking, and resets automatically for your next trip. |
+| **One-Tap Sideload Updates** | Every build on `main` publishes a direct **`AutoSpot-v*.apk`** asset on **GitHub Releases** signed with one persistent key—compatible with browser bookmarks or **Obtainium** for in-place upgrades that keep saved cars, history, and Accessibility permissions intact (still **zero `INTERNET` permission** in the app). |
 | **Safe On-Device Storage & Migrations** | Room SQLite (`MIGRATION_1_2`) + DataStore Preferences preserve your saved cars and drive logs across APK updates. |
 
 ---
@@ -47,10 +49,9 @@ Whether you drive a Tesla, Rivian, GM EV, or any Bluetooth-equipped vehicle, sha
 
 AutoSpot is distributed as a direct sideloadable APK so it can deliver full hands-free Quick Settings hotspot toggling on unrooted Android devices.
 
-### Option 1: Download Pre-Built APK
-1. Check the repository's **Releases** page, or open the **Actions** tab and click the latest passing **Build AutoSpot Debug APK** run.
-2. Download the **`AutoSpot-debug-apk`** artifact and extract `app-debug.apk`.
-3. Transfer `app-debug.apk` to your Android phone and tap to install.
+### Option 1: One-Tap Download via GitHub Releases (Recommended)
+1. Open the repository's [**Releases**](../../releases/latest) page and tap **`AutoSpot-v*.apk`** directly on your phone (no login or unzipping needed—also works great with **Obtainium** for one-tap update checks).
+2. Tap the downloaded APK to install or update in place. Because CI signs every release with the same persistent key (`DEBUG_KEYSTORE_BASE64`), upgrading preserves your saved cars, drive history, and Android Accessibility permissions.
 
 ### Option 2: Build from Source
 Requires **JDK 21** and the **Android SDK** (API 36).
@@ -154,7 +155,7 @@ AutoSpot is **100% local and offline by design**. It declares **no `INTERNET` pe
 - **MVVM + Coroutines / `StateFlow`** reactive state architecture with off-main-thread system probes
 - **Room (KSP)** with explicit schema migrations (`MIGRATION_1_2`) + **Jetpack DataStore Preferences**
 - **JUnit 4 + Robolectric** automated unit & Compose UI test suite (`./gradlew :app:testDebugUnitTest`)
-- **GitHub Actions CI** (`.github/workflows/android-apk.yml`) with concurrency control, GCS mirror Robolectric jar caching, automated tests, and downloadable debug APK artifacts
+- **GitHub Actions CI** (`.github/workflows/android-apk.yml`) running on Node 24 actions with concurrency control, GCS mirror Robolectric jar caching, automated tests, monotonic versioning, persistent signing, and automated **GitHub Releases** APK publishing
 
 ---
 

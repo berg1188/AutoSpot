@@ -597,6 +597,13 @@ class AutoSpotViewModel(
         launchSafe { repository.preferences.setUseDynamicColor(enabled) }
     }
 
+    fun updateMonthlyTrackerConfig(cycleStartDay: Int, budgetGb: Int) {
+        launchSafe(errorMessage = "Could not update monthly tracker") {
+            repository.preferences.setMonthlyTrackerConfig(cycleStartDay, budgetGb)
+            emitMessage("Updated monthly tracker")
+        }
+    }
+
     fun deleteSession(sessionId: Long) {
         launchSafe(errorMessage = "Could not delete drive") {
             repository.deleteSession(sessionId)
