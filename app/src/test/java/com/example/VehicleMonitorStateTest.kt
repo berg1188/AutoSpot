@@ -16,8 +16,11 @@ import com.example.service.BtEventDecision
 import com.example.service.CancelGraceOutcome
 import com.example.service.ConnectOutcome
 import com.example.service.DisconnectOutcome
+import com.example.service.HotspotObservationChange
 import com.example.service.LiveAutomationBus
 import com.example.service.LiveAutomationState
+import com.example.service.PauseDriveOutcome
+import com.example.service.ResumeDriveOutcome
 import com.example.service.TilePresentationResolver
 import com.example.service.ToggleOnOutcome
 import com.example.service.ToggleResult
@@ -939,5 +942,316 @@ class VehicleMonitorStateTest {
         )
         assertEquals(Tile.STATE_INACTIVE, pausedByUser.tileState)
         assertEquals("Paused", pausedByUser.subtitle)
+
+        val pausedForDrive = TilePresentationResolver.resolve(
+            hasBtPermission = true,
+            hasBluetoothAdapter = true,
+            isBluetoothEnabled = true,
+            live = LiveAutomationState(
+                isMonitorRunning = true,
+                isMonitoringEnabled = true,
+                phase = AutomationPhase.PAUSED_FOR_DRIVE,
+                connectedVehicleName = "Model 3"
+            )
+        )
+        assertEquals(Tile.STATE_INACTIVE, pausedForDrive.tileState)
+        assertEquals("Paused (Drive)", pausedForDrive.subtitle)
+    }
+
+    @Test
+    fun pauseForCurrentDriveHoldsUntilDisconnectResumesAndClearsAcrossCars() {
+        val engine = VehicleMonitorStateEngine()
+        val settings = GuardrailSettings()
+        val carA = VehicleProfile(macAddress = "AA:BB:CC:DD:EE:01", displayName = "Model 3", isEnabled = true, gracePeriodSeconds = 10)
+        val carB = VehicleProfile(macAddress = "AA:BB:CC:DD:EE:02", displayName = "Rivian R1S", isEnabled = true, gracePeriodSeconds = 10)
+
+        // Start session and turn hotspot ON
+        assertTrue(
+            engine.onBluetoothProfileConnected(
+                profile = carA,
+                settings = settings,
+                batteryPercent = 80,
+                isCharging = false,
+                currentHourOfDay = 12,
+                profileType = BluetoothProfile.A2DP,
+                nowEpochMs = 1_000_000L,
+                elapsedRealtimeMs = 10_000L,
+                mobileTxBytes = 100L,
+                mobileRxBytes = 200L
+            ) is ConnectOutcome.StartNewSession
+        )
+        assertEquals(
+            ToggleOnOutcome.Active,
+            engine.applyHotspotToggleOnResult(
+                targetMac = carA.macAddress,
+                result = ToggleResult.Toggled(nowOn = true),
+                hotspotInterfaceActive = true,
+                elapsedRealtimeMs = 12_000L,
+                mobileTxBytes = 100L,
+                mobileRxBytes = 200L
+            )
+        )
+
+        // Pause for current drive
+        val paused = engine.onPauseForCurrentDrive(
+            nowEpochMs = 1_060_000L,
+            elapsedRealtimeMs = 70_000L,
+            batteryPercent = 78,
+            isCharging = false,
+            mobileTxBytes = 600L,
+            mobileRxBytes = 1_200L
+        )
+        assertTrue(paused is PauseDriveOutcome.PausedForDrive)
+        paused as PauseDriveOutcome.PausedForDrive
+        assertTrue(paused.triggerHotspotOff)
+        assertEquals(SessionEndReason.MANUAL_OFF.name, paused.endedSession?.session?.endReason)
+        assertEquals(1_500L, paused.endedSession?.session?.mobileBytesDelta)
+        assertEquals(carA.macAddress, engine.pausedForDriveMac)
+        assertNull(engine.activeVehicle)
+
+        // Reconnect blip for same car stays paused; low battery update does nothing
+        val blip = engine.onBluetoothProfileConnected(
+            profile = carA,
+            settings = settings,
+            batteryPercent = 12,
+            isCharging = false,
+            currentHourOfDay = 12,
+            profileType = BluetoothProfile.HEADSET,
+            nowEpochMs = 1_070_000L,
+            elapsedRealtimeMs = 80_000L
+        )
+        assertTrue(blip is ConnectOutcome.PausedForDrive)
+        assertEquals(
+            BatteryUpdateOutcome.TelemetryOnly,
+            engine.onBatteryUpdate(settings = settings, batteryPercent = 12, isCharging = false)
+        )
+
+        // Disconnect one profile while another stays active -> stays paused
+        val partialDisconnect = engine.onBluetoothProfileDisconnected(
+            mac = carA.macAddress,
+            profileType = BluetoothProfile.HEADSET,
+            settings = settings
+        )
+        assertEquals(DisconnectOutcome.IgnoreOtherProfileStillActive, partialDisconnect)
+        assertEquals(carA.macAddress, engine.pausedForDriveMac)
+
+        // Resume explicitly during the drive
+        val resumed = engine.onResumePausedDrive(
+            profile = carA,
+            batteryPercent = 12,
+            isCharging = false,
+            nowEpochMs = 1_080_000L,
+            elapsedRealtimeMs = 90_000L,
+            mobileTxBytes = 2_000L,
+            mobileRxBytes = 3_000L
+        )
+        assertTrue(resumed is ResumeDriveOutcome.StartResumedSession)
+        assertNull(engine.pausedForDriveMac)
+        assertTrue(engine.manualGuardrailOverrideForSession)
+
+        // Pause again, then switching to a different car clears pause and starts carB
+        assertTrue(
+            engine.onPauseForCurrentDrive(
+                nowEpochMs = 1_090_000L,
+                elapsedRealtimeMs = 100_000L,
+                batteryPercent = 12
+            ) is PauseDriveOutcome.PausedForDrive
+        )
+        assertTrue(
+            engine.onBluetoothProfileConnected(
+                profile = carB,
+                settings = settings,
+                batteryPercent = 80,
+                isCharging = false,
+                currentHourOfDay = 12,
+                nowEpochMs = 1_100_000L,
+                elapsedRealtimeMs = 110_000L
+            ) is ConnectOutcome.StartNewSession
+        )
+        assertNull(engine.pausedForDriveMac)
+
+        // Pause carB, disconnect completely -> clears paused state so next trip starts fresh
+        assertTrue(
+            engine.onPauseForCurrentDrive(
+                nowEpochMs = 1_110_000L,
+                elapsedRealtimeMs = 120_000L,
+                batteryPercent = 79
+            ) is PauseDriveOutcome.PausedForDrive
+        )
+        val cleared = engine.onBluetoothProfileDisconnected(
+            mac = carB.macAddress,
+            profileType = BluetoothEventClassifier.PROFILE_NONE,
+            settings = settings
+        )
+        assertEquals(DisconnectOutcome.ClearedPausedDrive(carB.macAddress), cleared)
+        assertNull(engine.pausedForDriveMac)
+        assertTrue(
+            engine.onBluetoothProfileConnected(
+                profile = carB,
+                settings = settings,
+                batteryPercent = 79,
+                isCharging = false,
+                currentHourOfDay = 12,
+                nowEpochMs = 1_200_000L,
+                elapsedRealtimeMs = 210_000L
+            ) is ConnectOutcome.StartNewSession
+        )
+    }
+
+    @Test
+    fun pauseAfterGraceCancelAndDuringPendingUnlockBehaveCleanly() {
+        val engine = VehicleMonitorStateEngine()
+        val settings = GuardrailSettings()
+        val car = VehicleProfile(macAddress = "AA:BB:CC:DD:EE:10", displayName = "Model Y", isEnabled = true, gracePeriodSeconds = 10)
+
+        // Pending unlock pause -> shouldPersist = false and triggerHotspotOff = false
+        engine.onBluetoothProfileConnected(
+            profile = car,
+            settings = settings,
+            batteryPercent = 75,
+            isCharging = false,
+            currentHourOfDay = 10,
+            nowEpochMs = 1_000_000L,
+            elapsedRealtimeMs = 10_000L
+        )
+        engine.applyHotspotToggleOnResult(
+            targetMac = car.macAddress,
+            result = ToggleResult.WaitingForUnlock("Locked"),
+            hotspotInterfaceActive = false,
+            elapsedRealtimeMs = 11_000L
+        )
+        val unlockPaused = engine.onPauseForCurrentDrive(
+            nowEpochMs = 1_015_000L,
+            elapsedRealtimeMs = 25_000L,
+            batteryPercent = 75
+        ) as PauseDriveOutcome.PausedForDrive
+        assertFalse(unlockPaused.triggerHotspotOff)
+        assertFalse(unlockPaused.endedSession?.shouldPersist ?: true)
+
+        // After cancelling grace (already disconnected), pause ends cleanly without holding pausedForDriveMac
+        engine.clearPausedDriveState()
+        engine.onBluetoothProfileConnected(
+            profile = car,
+            settings = settings,
+            batteryPercent = 75,
+            isCharging = false,
+            currentHourOfDay = 10,
+            nowEpochMs = 2_000_000L,
+            elapsedRealtimeMs = 100_000L
+        )
+        engine.applyHotspotToggleOnResult(
+            targetMac = car.macAddress,
+            result = ToggleResult.Toggled(nowOn = true),
+            hotspotInterfaceActive = true,
+            elapsedRealtimeMs = 101_000L
+        )
+        engine.onBluetoothProfileDisconnected(mac = car.macAddress, settings = settings)
+        assertTrue(engine.onCancelGraceByUser() is CancelGraceOutcome.Cancelled)
+        val endedDisconnected = engine.onPauseForCurrentDrive(
+            nowEpochMs = 2_060_000L,
+            elapsedRealtimeMs = 160_000L,
+            batteryPercent = 74
+        )
+        assertTrue(endedDisconnected is PauseDriveOutcome.EndedDisconnectedSession)
+        assertTrue((endedDisconnected as PauseDriveOutcome.EndedDisconnectedSession).triggerHotspotOff)
+        assertNull(engine.pausedForDriveMac)
+    }
+
+    @Test
+    fun passiveManualSoftApOffDebouncesPausesTrackingResumesAndSkipsDisconnectToggle() {
+        val engine = VehicleMonitorStateEngine()
+        val settings = GuardrailSettings(pauseHotspotOnMidDriveLowBattery = true, globalBatteryFloorPercent = 20)
+        val car = VehicleProfile(macAddress = "AA:BB:CC:DD:EE:20", displayName = "Rivian", isEnabled = true, gracePeriodSeconds = 15)
+
+        engine.onBluetoothProfileConnected(
+            profile = car,
+            settings = settings,
+            batteryPercent = 80,
+            isCharging = false,
+            currentHourOfDay = 14,
+            nowEpochMs = 1_000_000L,
+            elapsedRealtimeMs = 0L,
+            mobileTxBytes = 100L,
+            mobileRxBytes = 100L
+        )
+        // Before SoftAP is ever observed active, off ticks must NOT pause tracking
+        engine.applyHotspotToggleOnResult(
+            targetMac = car.macAddress,
+            result = ToggleResult.Toggled(nowOn = true),
+            hotspotInterfaceActive = false,
+            elapsedRealtimeMs = 1_000L,
+            mobileTxBytes = 100L,
+            mobileRxBytes = 100L
+        )
+        repeat(5) { idx ->
+            assertEquals(
+                HotspotObservationChange.UNCHANGED,
+                engine.onHotspotInterfaceObserved(false, 2_000L + idx * 1_000L, 100L, 100L)
+            )
+        }
+        assertFalse(engine.isHotspotManuallyOffInSession)
+
+        // Observe SoftAP active and accumulate 10s & 900 bytes
+        assertEquals(
+            HotspotObservationChange.UNCHANGED,
+            engine.onHotspotInterfaceObserved(true, 10_000L, 100L, 100L)
+        )
+        assertEquals(900L, engine.trafficTracker.sample(400L, 700L))
+
+        // 2 off ticks followed by active tick -> blip ignored
+        assertEquals(HotspotObservationChange.UNCHANGED, engine.onHotspotInterfaceObserved(false, 11_000L, 400L, 700L))
+        assertEquals(HotspotObservationChange.UNCHANGED, engine.onHotspotInterfaceObserved(false, 12_000L, 400L, 700L))
+        assertEquals(HotspotObservationChange.UNCHANGED, engine.onHotspotInterfaceObserved(true, 13_000L, 400L, 700L))
+        assertFalse(engine.isHotspotManuallyOffInSession)
+
+        // 3 consecutive off ticks -> pauses tracking and freezes active time & bytes
+        assertEquals(HotspotObservationChange.UNCHANGED, engine.onHotspotInterfaceObserved(false, 19_000L, 400L, 700L))
+        assertEquals(HotspotObservationChange.UNCHANGED, engine.onHotspotInterfaceObserved(false, 20_000L, 400L, 700L))
+        assertEquals(
+            HotspotObservationChange.PAUSED_MANUALLY_OFF,
+            engine.onHotspotInterfaceObserved(false, 21_000L, 400L, 700L)
+        )
+        assertTrue(engine.isHotspotManuallyOffInSession)
+        assertEquals(20L, engine.currentHotspotActiveSeconds(50_000L))
+
+        // Phone-only cellular traffic during pause is ignored
+        assertEquals(900L, engine.trafficTracker.sample(5_400L, 9_700L))
+        // Low battery update while manually off does NOT trigger mid-drive shutoff
+        assertEquals(
+            BatteryUpdateOutcome.TelemetryOnly,
+            engine.onBatteryUpdate(settings = settings, batteryPercent = 12, isCharging = false)
+        )
+
+        // Turning SoftAP back on resumes tracking without counting paused bytes
+        assertEquals(
+            HotspotObservationChange.RESUMED_MANUALLY_ON,
+            engine.onHotspotInterfaceObserved(true, 60_000L, 5_400L, 9_700L)
+        )
+        assertFalse(engine.isHotspotManuallyOffInSession)
+        assertEquals(1_200L, engine.trafficTracker.sample(5_500L, 9_900L))
+        assertEquals(25L, engine.currentHotspotActiveSeconds(65_000L))
+
+        // Manual off again (3 ticks) then disconnect -> finishes immediately without grace or QS toggle
+        engine.onHotspotInterfaceObserved(false, 66_000L, 5_500L, 9_900L)
+        engine.onHotspotInterfaceObserved(false, 67_000L, 5_500L, 9_900L)
+        assertEquals(
+            HotspotObservationChange.PAUSED_MANUALLY_OFF,
+            engine.onHotspotInterfaceObserved(false, 68_000L, 5_500L, 9_900L)
+        )
+        val disconnect = engine.onBluetoothProfileDisconnected(
+            mac = car.macAddress,
+            settings = settings,
+            nowEpochMs = 1_120_000L,
+            elapsedRealtimeMs = 120_000L,
+            batteryPercent = 70,
+            mobileTxBytes = 20_000L,
+            mobileRxBytes = 30_000L
+        )
+        assertTrue(disconnect is DisconnectOutcome.FinishImmediately)
+        disconnect as DisconnectOutcome.FinishImmediately
+        assertFalse(disconnect.triggerHotspotOff)
+        assertEquals(SessionEndReason.MANUAL_OFF.name, disconnect.ended?.session?.endReason)
+        assertEquals(1_200L, disconnect.ended?.session?.mobileBytesDelta)
+        assertEquals(28L, disconnect.ended?.session?.hotspotActiveSeconds)
     }
 }

@@ -700,6 +700,14 @@ class AutoSpotDataAndVmTest {
                 assertEquals("Turning hotspot on for this drive", vm.snackbarMessages.first())
                 assertEquals(1, bridge.overrideCount)
 
+                vm.pauseHotspotForThisDrive()
+                assertEquals("Hotspot paused for this drive", vm.snackbarMessages.first())
+                assertEquals(1, bridge.pauseDriveCount)
+
+                vm.resumePausedDrive()
+                assertEquals("Resuming hotspot for this drive", vm.snackbarMessages.first())
+                assertEquals(1, bridge.resumeDriveCount)
+
                 bridge.nextToggleResult = ToggleResult.Toggled(nowOn = true)
                 LiveAutomationBus.update { it.copy(isHotspotActive = true, hotspotObservedByTile = true) }
                 vm.runHotspotToggleTest(true)
@@ -775,6 +783,8 @@ class AutoSpotDataAndVmTest {
         var stopCount: Int = 0
         var cancelGraceCount: Int = 0
         var overrideCount: Int = 0
+        var pauseDriveCount: Int = 0
+        var resumeDriveCount: Int = 0
         var startFailure: Exception? = null
         var nextToggleResult: ToggleResult = ToggleResult.AlreadyInDesiredState(isOn = false)
         var toggleException: Exception? = null
@@ -817,6 +827,14 @@ class AutoSpotDataAndVmTest {
 
         override fun overrideGuardrail(context: Context) {
             overrideCount++
+        }
+
+        override fun pauseDrive(context: Context) {
+            pauseDriveCount++
+        }
+
+        override fun resumeDrive(context: Context) {
+            resumeDriveCount++
         }
 
         override suspend fun requestHotspotToggle(desiredOn: Boolean, reason: String): ToggleResult {

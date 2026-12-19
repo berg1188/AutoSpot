@@ -44,6 +44,8 @@ sealed interface ConnectOutcome {
     ) : ConnectOutcome
     data class DisabledWhileActive(val previousEnded: EndedSessionInfo?) : ConnectOutcome
     data object ClearedBlocked : ConnectOutcome
+    data class PausedForDrive(val vehicle: VehicleProfile) : ConnectOutcome
+    data object ClearedPaused : ConnectOutcome
 }
 
 sealed interface ToggleOnOutcome {
@@ -57,9 +59,36 @@ sealed interface DisconnectOutcome {
     data object Ignore : DisconnectOutcome
     data object IgnoreOtherProfileStillActive : DisconnectOutcome
     data class ClearedBlockedVehicle(val mac: String) : DisconnectOutcome
+    data class ClearedPausedDrive(val mac: String) : DisconnectOutcome
     data class CancelledPendingUnlockAndEnded(val ended: EndedSessionInfo?) : DisconnectOutcome
     data class FinishImmediately(val ended: EndedSessionInfo?, val triggerHotspotOff: Boolean) : DisconnectOutcome
     data class StartGraceCountdown(val vehicle: VehicleProfile, val graceSeconds: Int) : DisconnectOutcome
+}
+
+sealed interface PauseDriveOutcome {
+    data object NotActive : PauseDriveOutcome
+    data class PausedForDrive(
+        val endedSession: EndedSessionInfo?,
+        val vehicle: VehicleProfile,
+        val triggerHotspotOff: Boolean
+    ) : PauseDriveOutcome
+    data class EndedDisconnectedSession(
+        val endedSession: EndedSessionInfo?,
+        val vehicle: VehicleProfile,
+        val triggerHotspotOff: Boolean
+    ) : PauseDriveOutcome
+}
+
+sealed interface ResumeDriveOutcome {
+    data object NotPaused : ResumeDriveOutcome
+    data class ResumeExistingSession(val vehicle: VehicleProfile) : ResumeDriveOutcome
+    data class StartResumedSession(val vehicle: VehicleProfile) : ResumeDriveOutcome
+}
+
+enum class HotspotObservationChange {
+    UNCHANGED,
+    PAUSED_MANUALLY_OFF,
+    RESUMED_MANUALLY_ON
 }
 
 sealed interface CancelGraceOutcome {
@@ -119,6 +148,12 @@ class VehicleMonitorStateEngine {
         private set
     var manualGuardrailOverrideForSession: Boolean = false
         private set
+    var pausedForDriveMac: String? = null
+        private set
+    var pausedForDriveVehicleName: String? = null
+        private set
+    var isHotspotManuallyOffInSession: Boolean = false
+        private set
     var pendingBlockedVehicleMac: String? = null
         private set
     var pendingBlockedCode: GuardrailBlockCode? = null
@@ -132,6 +167,8 @@ class VehicleMonitorStateEngine {
     var autoOffSuppressedForDisconnect: Boolean = false
         private set
 
+    private var hotspotObservedActiveInCurrentSession: Boolean = false
+    private var consecutiveSoftApOffTicks: Int = 0
     private var hotspotActiveStartElapsedMs: Long? = null
     private var accumulatedHotspotActiveMs: Long = 0L
     private var pendingUnlockOffQueuedElapsedMs: Long = 0L
@@ -191,11 +228,23 @@ class VehicleMonitorStateEngine {
                 clearBlockedState()
                 return ConnectOutcome.ClearedBlocked
             }
+            if (pausedForDriveMac == mac) {
+                clearPausedDriveState()
+                return ConnectOutcome.ClearedPaused
+            }
             return ConnectOutcome.IgnoredDisabled(normalizedProfile)
         }
 
         val currentActive = activeVehicle
         val currentActiveMac = BluetoothEventClassifier.normalizeMac(currentActive?.macAddress)
+
+        if (pausedForDriveMac == mac) {
+            pausedForDriveVehicleName = normalizedProfile.displayName
+            return ConnectOutcome.PausedForDrive(normalizedProfile)
+        }
+        if (pausedForDriveMac != null && pausedForDriveMac != mac) {
+            clearPausedDriveState()
+        }
 
         if (currentActiveMac == mac) {
             activeVehicle = normalizedProfile
@@ -323,6 +372,7 @@ class VehicleMonitorStateEngine {
     ): ConnectOutcome {
         val mac = BluetoothEventClassifier.normalizeMac(profile.macAddress) ?: return ConnectOutcome.Ignored
         val normalizedProfile = profile.copy(macAddress = mac)
+        clearPausedDriveState()
         clearBlockedState()
         pendingToggleAfterUnlock = null
         pendingUnlockOffQueuedElapsedMs = 0L
@@ -360,6 +410,11 @@ class VehicleMonitorStateEngine {
                 if (result.isOn || hotspotInterfaceActive) {
                     pendingToggleAfterUnlock = null
                     sessionHotspotAutoToggled = true
+                    isHotspotManuallyOffInSession = false
+                    consecutiveSoftApOffTicks = 0
+                    if (hotspotInterfaceActive) {
+                        hotspotObservedActiveInCurrentSession = true
+                    }
                     lastConnectedPhase = AutomationPhase.ACTIVE
                     if (hotspotActiveStartElapsedMs == null) {
                         hotspotActiveStartElapsedMs = elapsedRealtimeMs
@@ -368,9 +423,9 @@ class VehicleMonitorStateEngine {
                     ToggleOnOutcome.Active
                 } else {
                     pendingToggleAfterUnlock = null
-                    sessionHotspotAutoToggled = false
                     lastConnectedPhase = AutomationPhase.FALLBACK_REQUIRED
-                    trafficTracker.setAccumulating(false, resetIfPausing = true)
+                    trafficTracker.setAccumulating(false, resetIfPausing = !sessionHotspotAutoToggled)
+                    sessionHotspotAutoToggled = false
                     ToggleOnOutcome.FallbackRequired("Hotspot stayed off")
                 }
             }
@@ -378,6 +433,11 @@ class VehicleMonitorStateEngine {
                 if (result.nowOn) {
                     pendingToggleAfterUnlock = null
                     sessionHotspotAutoToggled = true
+                    isHotspotManuallyOffInSession = false
+                    consecutiveSoftApOffTicks = 0
+                    if (hotspotInterfaceActive) {
+                        hotspotObservedActiveInCurrentSession = true
+                    }
                     lastConnectedPhase = AutomationPhase.ACTIVE
                     if (hotspotActiveStartElapsedMs == null) {
                         hotspotActiveStartElapsedMs = elapsedRealtimeMs
@@ -386,24 +446,22 @@ class VehicleMonitorStateEngine {
                     ToggleOnOutcome.Active
                 } else {
                     pendingToggleAfterUnlock = null
-                    sessionHotspotAutoToggled = false
                     lastConnectedPhase = AutomationPhase.FALLBACK_REQUIRED
-                    trafficTracker.setAccumulating(false, resetIfPausing = true)
+                    trafficTracker.setAccumulating(false, resetIfPausing = !sessionHotspotAutoToggled)
+                    sessionHotspotAutoToggled = false
                     ToggleOnOutcome.FallbackRequired("Hotspot did not turn on — tap Settings to check")
                 }
             }
             is ToggleResult.WaitingForUnlock -> {
                 pendingToggleAfterUnlock = true
-                sessionHotspotAutoToggled = false
                 lastConnectedPhase = AutomationPhase.WAITING_FOR_UNLOCK
-                trafficTracker.setAccumulating(false, resetIfPausing = true)
+                trafficTracker.setAccumulating(false, resetIfPausing = !sessionHotspotAutoToggled)
                 ToggleOnOutcome.WaitingForUnlock(result.reason)
             }
             is ToggleResult.FallbackRequired -> {
                 pendingToggleAfterUnlock = null
-                sessionHotspotAutoToggled = false
                 lastConnectedPhase = AutomationPhase.FALLBACK_REQUIRED
-                trafficTracker.setAccumulating(false, resetIfPausing = true)
+                trafficTracker.setAccumulating(false, resetIfPausing = !sessionHotspotAutoToggled)
                 ToggleOnOutcome.FallbackRequired(result.reason)
             }
         }
@@ -447,6 +505,11 @@ class VehicleMonitorStateEngine {
             return DisconnectOutcome.ClearedBlockedVehicle(normMac)
         }
 
+        if (pausedForDriveMac == normMac) {
+            clearPausedDriveState()
+            return DisconnectOutcome.ClearedPausedDrive(normMac)
+        }
+
         val current = activeVehicle ?: return DisconnectOutcome.Ignore
         if (BluetoothEventClassifier.normalizeMac(current.macAddress) != normMac) {
             return DisconnectOutcome.Ignore
@@ -469,6 +532,20 @@ class VehicleMonitorStateEngine {
                 chargingSource = chargingSource
             )
             return DisconnectOutcome.CancelledPendingUnlockAndEnded(ended?.copy(shouldPersist = false))
+        }
+
+        if (isHotspotManuallyOffInSession) {
+            val ended = snapshotAndClearActiveSession(
+                reason = SessionEndReason.MANUAL_OFF,
+                nowEpochMs = nowEpochMs,
+                elapsedRealtimeMs = elapsedRealtimeMs,
+                batteryPercent = batteryPercent,
+                isCharging = isCharging,
+                mobileTxBytes = mobileTxBytes,
+                mobileRxBytes = mobileRxBytes,
+                chargingSource = chargingSource
+            )
+            return DisconnectOutcome.FinishImmediately(ended = ended, triggerHotspotOff = false)
         }
 
         if (!settings.autoDisableOnDisconnect) {
@@ -699,6 +776,7 @@ class VehicleMonitorStateEngine {
 
         val active = activeVehicle ?: return BatteryUpdateOutcome.TelemetryOnly
         if (!manualGuardrailOverrideForSession &&
+            !isHotspotManuallyOffInSession &&
             !isCharging &&
             settings.pauseHotspotOnMidDriveLowBattery
         ) {
@@ -759,6 +837,15 @@ class VehicleMonitorStateEngine {
             }
         }
 
+        val pausedMac = pausedForDriveMac
+        if (pausedMac != null) {
+            val match = byMac[pausedMac]
+            if (match == null || !match.isEnabled) {
+                clearPausedDriveState()
+                return ConnectOutcome.ClearedPaused
+            }
+        }
+
         val active = activeVehicle ?: return ConnectOutcome.Ignored
         val activeNorm = BluetoothEventClassifier.normalizeMac(active.macAddress) ?: return ConnectOutcome.Ignored
         val updated = byMac[activeNorm]
@@ -788,6 +875,150 @@ class VehicleMonitorStateEngine {
         pendingBlockedVehicleMac = null
         pendingBlockedCode = null
         pendingBlockedReason = null
+    }
+
+    fun clearPausedDriveState() {
+        pausedForDriveMac = null
+        pausedForDriveVehicleName = null
+    }
+
+    fun onPauseForCurrentDrive(
+        nowEpochMs: Long = System.currentTimeMillis(),
+        elapsedRealtimeMs: Long = nowEpochMs,
+        batteryPercent: Int = 100,
+        isCharging: Boolean = false,
+        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
+        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
+        chargingSource: String = ""
+    ): PauseDriveOutcome {
+        val vehicle = activeVehicle ?: return PauseDriveOutcome.NotActive
+        val normMac = BluetoothEventClassifier.normalizeMac(vehicle.macAddress) ?: vehicle.macAddress
+        val alreadyDisconnected = autoOffSuppressedForDisconnect || isGraceCountdownActive
+        val wasManuallyOff = isHotspotManuallyOffInSession
+        val rawEnded = snapshotAndClearActiveSession(
+            reason = SessionEndReason.MANUAL_OFF,
+            nowEpochMs = nowEpochMs,
+            elapsedRealtimeMs = elapsedRealtimeMs,
+            batteryPercent = batteryPercent,
+            isCharging = isCharging,
+            mobileTxBytes = mobileTxBytes,
+            mobileRxBytes = mobileRxBytes,
+            chargingSource = chargingSource
+        )
+        val ended = rawEnded?.let {
+            if (it.wasWaitingForUnlockOn) it.copy(shouldPersist = false) else it
+        }
+        val triggerOff = ended != null && !ended.wasWaitingForUnlockOn && !wasManuallyOff
+        return if (alreadyDisconnected) {
+            PauseDriveOutcome.EndedDisconnectedSession(
+                endedSession = ended,
+                vehicle = vehicle,
+                triggerHotspotOff = triggerOff
+            )
+        } else {
+            pausedForDriveMac = normMac
+            pausedForDriveVehicleName = vehicle.displayName
+            PauseDriveOutcome.PausedForDrive(
+                endedSession = ended,
+                vehicle = vehicle,
+                triggerHotspotOff = triggerOff
+            )
+        }
+    }
+
+    fun onResumePausedDrive(
+        profile: VehicleProfile?,
+        batteryPercent: Int,
+        isCharging: Boolean,
+        chargingSource: String = "",
+        nowEpochMs: Long = System.currentTimeMillis(),
+        elapsedRealtimeMs: Long = nowEpochMs,
+        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
+        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
+    ): ResumeDriveOutcome {
+        val active = activeVehicle
+        if (active != null && isHotspotManuallyOffInSession) {
+            isHotspotManuallyOffInSession = false
+            consecutiveSoftApOffTicks = 0
+            lastConnectedPhase = AutomationPhase.TOGGLING_ON
+            return ResumeDriveOutcome.ResumeExistingSession(active)
+        }
+
+        val pausedMac = pausedForDriveMac
+        if (active == null && pausedMac != null && profile != null) {
+            val mac = BluetoothEventClassifier.normalizeMac(profile.macAddress) ?: return ResumeDriveOutcome.NotPaused
+            if (mac != pausedMac || !profile.isEnabled) return ResumeDriveOutcome.NotPaused
+            val normalized = profile.copy(macAddress = mac)
+            clearPausedDriveState()
+            clearBlockedState()
+            pendingToggleAfterUnlock = null
+            pendingUnlockOffQueuedElapsedMs = 0L
+            startSessionInternal(
+                profile = normalized,
+                nowEpochMs = nowEpochMs,
+                elapsedRealtimeMs = elapsedRealtimeMs,
+                batteryPercent = batteryPercent,
+                isCharging = isCharging,
+                chargingSource = chargingSource,
+                mobileTxBytes = mobileTxBytes,
+                mobileRxBytes = mobileRxBytes,
+                manualOverride = true
+            )
+            return ResumeDriveOutcome.StartResumedSession(normalized)
+        }
+
+        return ResumeDriveOutcome.NotPaused
+    }
+
+    fun onHotspotInterfaceObserved(
+        interfaceActive: Boolean,
+        elapsedRealtimeMs: Long,
+        mobileTxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED,
+        mobileRxBytes: Long = TrafficStatsDeltaTracker.UNSUPPORTED
+    ): HotspotObservationChange {
+        if (activeVehicle == null ||
+            pendingToggleAfterUnlock == true ||
+            lastConnectedPhase != AutomationPhase.ACTIVE
+        ) {
+            return HotspotObservationChange.UNCHANGED
+        }
+
+        if (interfaceActive) {
+            hotspotObservedActiveInCurrentSession = true
+            consecutiveSoftApOffTicks = 0
+            if (isHotspotManuallyOffInSession) {
+                isHotspotManuallyOffInSession = false
+                hotspotActiveStartElapsedMs = elapsedRealtimeMs
+                trafficTracker.setAccumulating(true, mobileTxBytes, mobileRxBytes)
+                return HotspotObservationChange.RESUMED_MANUALLY_ON
+            }
+            if (hotspotActiveStartElapsedMs == null) {
+                hotspotActiveStartElapsedMs = elapsedRealtimeMs
+            }
+            return HotspotObservationChange.UNCHANGED
+        }
+
+        if (!hotspotObservedActiveInCurrentSession) {
+            return HotspotObservationChange.UNCHANGED
+        }
+
+        consecutiveSoftApOffTicks++
+        if (!isHotspotManuallyOffInSession && consecutiveSoftApOffTicks >= MANUAL_OFF_DEBOUNCE_TICKS) {
+            val spanStart = hotspotActiveStartElapsedMs
+            if (spanStart != null && elapsedRealtimeMs >= spanStart) {
+                accumulatedHotspotActiveMs += (elapsedRealtimeMs - spanStart)
+            }
+            hotspotActiveStartElapsedMs = null
+            trafficTracker.setAccumulating(false, resetIfPausing = false)
+            isHotspotManuallyOffInSession = true
+            return HotspotObservationChange.PAUSED_MANUALLY_OFF
+        }
+        return HotspotObservationChange.UNCHANGED
+    }
+
+    fun currentHotspotActiveSeconds(elapsedRealtimeMs: Long): Long {
+        val spanMs = hotspotActiveStartElapsedMs?.let { (elapsedRealtimeMs - it).coerceAtLeast(0L) } ?: 0L
+        return ((accumulatedHotspotActiveMs + spanMs) / 1000L).coerceAtLeast(0L)
     }
 
     fun snapshotAndClearActiveSession(
@@ -829,6 +1060,9 @@ class VehicleMonitorStateEngine {
         sessionChargingSource = ""
         sessionHotspotAutoToggled = false
         manualGuardrailOverrideForSession = false
+        isHotspotManuallyOffInSession = false
+        hotspotObservedActiveInCurrentSession = false
+        consecutiveSoftApOffTicks = 0
         hotspotActiveStartElapsedMs = null
         accumulatedHotspotActiveMs = 0L
         isGraceCountdownActive = false
@@ -905,6 +1139,9 @@ class VehicleMonitorStateEngine {
         sessionChargingSource = if (isCharging) chargingSource else ""
         sessionHotspotAutoToggled = false
         manualGuardrailOverrideForSession = manualOverride
+        isHotspotManuallyOffInSession = false
+        hotspotObservedActiveInCurrentSession = false
+        consecutiveSoftApOffTicks = 0
         hotspotActiveStartElapsedMs = null
         accumulatedHotspotActiveMs = 0L
         isGraceCountdownActive = false
@@ -924,5 +1161,6 @@ class VehicleMonitorStateEngine {
 
     companion object {
         const val STALE_UNLOCK_OFF_TIMEOUT_MS = 15L * 60L * 1000L
+        const val MANUAL_OFF_DEBOUNCE_TICKS = 3
     }
 }

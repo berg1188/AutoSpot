@@ -17,7 +17,8 @@ enum class AutomationPhase(val label: String) {
     TOGGLING_OFF("Turning Hotspot Off…"),
     GUARDRAIL_BLOCKED("Paused by Battery Rules"),
     WAITING_FOR_UNLOCK("Unlock Phone to Start"),
-    FALLBACK_REQUIRED("Tap to Turn On Hotspot")
+    FALLBACK_REQUIRED("Tap to Turn On Hotspot"),
+    PAUSED_FOR_DRIVE("Hotspot Paused for Drive")
 }
 
 data class TraceEntry(

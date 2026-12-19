@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ElectricCar
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SettingsEthernet
@@ -102,6 +103,8 @@ fun DashboardScreen(
     onToggleMonitoring: (Boolean) -> Unit,
     onCancelGrace: () -> Unit,
     onOverrideGuardrail: () -> Unit,
+    onPauseDrive: () -> Unit = {},
+    onResumeDrive: () -> Unit = {},
     onManualToggleHotspot: (Boolean) -> Unit,
     onOpenVehiclesSetup: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -131,7 +134,9 @@ fun DashboardScreen(
         AutomationPhase.WAITING_FOR_UNLOCK -> semantic.warning
         AutomationPhase.FALLBACK_REQUIRED -> MaterialTheme.colorScheme.error
         AutomationPhase.IDLE, AutomationPhase.CONNECTED -> MaterialTheme.colorScheme.primary
-        AutomationPhase.TOGGLING_OFF, AutomationPhase.PAUSED -> MaterialTheme.colorScheme.onSurfaceVariant
+        AutomationPhase.TOGGLING_OFF,
+        AutomationPhase.PAUSED,
+        AutomationPhase.PAUSED_FOR_DRIVE -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     val targetOrbContainer = when (effectivePhase) {
@@ -141,7 +146,9 @@ fun DashboardScreen(
         AutomationPhase.WAITING_FOR_UNLOCK -> semantic.warningContainer
         AutomationPhase.FALLBACK_REQUIRED -> MaterialTheme.colorScheme.errorContainer
         AutomationPhase.IDLE, AutomationPhase.CONNECTED -> MaterialTheme.colorScheme.primaryContainer
-        AutomationPhase.TOGGLING_OFF, AutomationPhase.PAUSED -> MaterialTheme.colorScheme.surfaceContainerHighest
+        AutomationPhase.TOGGLING_OFF,
+        AutomationPhase.PAUSED,
+        AutomationPhase.PAUSED_FOR_DRIVE -> MaterialTheme.colorScheme.surfaceContainerHighest
     }
 
     val accentColor by animateColorAsState(
@@ -454,6 +461,9 @@ fun DashboardScreen(
 
                             val enabledCars = state.vehicles.filter { it.isEnabled }
                             val subtitle = when {
+                                effectivePhase == AutomationPhase.PAUSED_FOR_DRIVE ->
+                                    live.connectedVehicleName?.let { "Connected to $it • Resets next drive" }
+                                        ?: "Resets on your next drive"
                                 live.connectedVehicleName != null -> "Connected to ${live.connectedVehicleName}"
                                 !state.settings.monitoringEnabled -> "Auto-start is paused"
                                 enabledCars.isEmpty() -> "Add your car to start hands-free hotspot"
@@ -619,6 +629,33 @@ fun DashboardScreen(
                             )
                         }
 
+                        AutomationPhase.PAUSED_FOR_DRIVE -> {
+                            PhaseActionCallout(
+                                icon = Icons.Default.PauseCircleOutline,
+                                title = "Paused for This Drive",
+                                message = "Hotspot stays off while connected to ${live.connectedVehicleName ?: "your car"} and will auto-start again on your next trip.",
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                testTag = "callout_paused_for_drive",
+                                actions = {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = onResumeDrive,
+                                            modifier = Modifier.testTag("resume_drive_button")
+                                        ) {
+                                            Text(stringResource(R.string.action_resume_hotspot))
+                                        }
+                                        OutlinedButton(onClick = launchHotspotSettings) {
+                                            Text(hotspotSettingsLabel)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
                         else -> Unit
                     }
 
@@ -755,99 +792,120 @@ fun DashboardScreen(
                     }
 
                     // Clean Manual Actions
-                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                        val sideBySide = maxWidth >= 300.dp && fontScale < 1.35f
-                        val manualLabel = if (live.isHotspotActive) {
-                            stringResource(R.string.action_toggle_hotspot_off)
-                        } else {
-                            stringResource(R.string.action_toggle_hotspot_on)
-                        }
-                        if (sideBySide) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Button(
-                                    onClick = { onManualToggleHotspot(!live.isHotspotActive) },
-                                    enabled = !state.isSelfTestRunning,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("dashboard_manual_toggle_button")
-                                ) {
-                                    if (state.isSelfTestRunning) {
-                                        CircularProgressIndicator(
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(16.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = if (live.isHotspotActive) Icons.Default.WifiTetheringOff else Icons.Default.WifiTethering,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = manualLabel,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = launchHotspotSettings,
-                                    modifier = Modifier.testTag("open_tether_settings_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.SettingsEthernet,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Settings")
-                                }
+                    if (effectivePhase != AutomationPhase.PAUSED_FOR_DRIVE) {
+                        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                            val sideBySide = maxWidth >= 300.dp && fontScale < 1.35f
+                            val isActiveDrive = effectivePhase == AutomationPhase.ACTIVE &&
+                                live.connectedVehicleMac != null
+                            val manualLabel = when {
+                                isActiveDrive -> stringResource(R.string.action_pause_this_drive)
+                                live.isHotspotActive -> stringResource(R.string.action_toggle_hotspot_off)
+                                else -> stringResource(R.string.action_toggle_hotspot_on)
                             }
-                        } else {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { onManualToggleHotspot(!live.isHotspotActive) },
-                                    enabled = !state.isSelfTestRunning,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("dashboard_manual_toggle_button")
+                            val manualTag = if (isActiveDrive) {
+                                "pause_drive_button"
+                            } else {
+                                "dashboard_manual_toggle_button"
+                            }
+                            val manualEnabled = if (isActiveDrive) true else !state.isSelfTestRunning
+                            val manualIcon = when {
+                                isActiveDrive -> Icons.Default.PauseCircleOutline
+                                live.isHotspotActive -> Icons.Default.WifiTetheringOff
+                                else -> Icons.Default.WifiTethering
+                            }
+                            val manualAction: () -> Unit = if (isActiveDrive) {
+                                onPauseDrive
+                            } else {
+                                { onManualToggleHotspot(!live.isHotspotActive) }
+                            }
+
+                            if (sideBySide) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    if (state.isSelfTestRunning) {
-                                        CircularProgressIndicator(
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(16.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary
+                                    Button(
+                                        onClick = manualAction,
+                                        enabled = manualEnabled,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag(manualTag)
+                                    ) {
+                                        if (!isActiveDrive && state.isSelfTestRunning) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(16.dp),
+                                                color = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = manualIcon,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = manualLabel,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
-                                    } else {
+                                    }
+                                    OutlinedButton(
+                                        onClick = launchHotspotSettings,
+                                        modifier = Modifier.testTag("open_tether_settings_button")
+                                    ) {
                                         Icon(
-                                            imageVector = if (live.isHotspotActive) Icons.Default.WifiTetheringOff else Icons.Default.WifiTethering,
+                                            imageVector = Icons.Default.SettingsEthernet,
                                             contentDescription = null,
                                             modifier = Modifier.size(18.dp)
                                         )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Settings")
                                     }
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(text = manualLabel)
                                 }
-                                OutlinedButton(
-                                    onClick = launchHotspotSettings,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("open_tether_settings_button")
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.SettingsEthernet,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Settings")
+                                    Button(
+                                        onClick = manualAction,
+                                        enabled = manualEnabled,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag(manualTag)
+                                    ) {
+                                        if (!isActiveDrive && state.isSelfTestRunning) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(16.dp),
+                                                color = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = manualIcon,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(text = manualLabel)
+                                    }
+                                    OutlinedButton(
+                                        onClick = launchHotspotSettings,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("open_tether_settings_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SettingsEthernet,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Settings")
+                                    }
                                 }
                             }
                         }

@@ -166,6 +166,8 @@ class ExampleRobolectricTest {
         )
         var cancelGraceCalls = 0
         var overrideCalls = 0
+        var pauseDriveCalls = 0
+        var resumeDriveCalls = 0
         var openVehiclesCalls = 0
         var toggledMonitoring: Boolean? = null
 
@@ -179,6 +181,8 @@ class ExampleRobolectricTest {
                             onToggleMonitoring = { toggledMonitoring = it },
                             onCancelGrace = { cancelGraceCalls++ },
                             onOverrideGuardrail = { overrideCalls++ },
+                            onPauseDrive = { pauseDriveCalls++ },
+                            onResumeDrive = { resumeDriveCalls++ },
                             onManualToggleHotspot = {},
                             onOpenVehiclesSetup = { openVehiclesCalls++ },
                             onOpenHistory = {},
@@ -198,7 +202,7 @@ class ExampleRobolectricTest {
             composeRule.onNodeWithTag("master_monitor_switch").performClick()
             assertEquals(false, toggledMonitoring)
 
-            // Transition to ACTIVE drive -> live telemetry strip appears
+            // Transition to ACTIVE drive -> live telemetry strip & Pause for This Drive appear
             scenario.onActivity {
                 stateHolder.value = stateHolder.value.copy(
                     live = stateHolder.value.live.copy(
@@ -223,6 +227,38 @@ class ExampleRobolectricTest {
             composeRule.onNodeWithText("2m 05s").assertIsDisplayed()
             composeRule.onNodeWithText("5.0 MB").assertIsDisplayed()
             composeRule.onNodeWithText("82%").assertIsDisplayed()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("pause_drive_button"))
+            composeRule.onNodeWithTag("pause_drive_button").assertIsDisplayed().performClick()
+            assertEquals(1, pauseDriveCalls)
+
+            // Transition to PAUSED_FOR_DRIVE -> verify callout and Resume Hotspot button
+            scenario.onActivity {
+                stateHolder.value = stateHolder.value.copy(
+                    live = stateHolder.value.live.copy(
+                        phase = AutomationPhase.PAUSED_FOR_DRIVE,
+                        isHotspotActive = false,
+                        activeSessionStartMs = null
+                    )
+                )
+            }
+            composeRule.waitForIdle()
+            composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("callout_paused_for_drive"))
+            composeRule.onNodeWithTag("callout_paused_for_drive").assertIsDisplayed()
+            composeRule.onNodeWithTag("pause_drive_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("dashboard_manual_toggle_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("resume_drive_button").assertIsDisplayed().performClick()
+            assertEquals(1, resumeDriveCalls)
+
+            // Restore ACTIVE context before testing GRACE_COUNTDOWN
+            scenario.onActivity {
+                stateHolder.value = stateHolder.value.copy(
+                    live = stateHolder.value.live.copy(
+                        phase = AutomationPhase.ACTIVE,
+                        isHotspotActive = true,
+                        activeSessionStartMs = 1_700_000_000_000L
+                    )
+                )
+            }
 
             // Transition to GRACE_COUNTDOWN and tap "Keep Hotspot On"
             scenario.onActivity {

@@ -38,6 +38,7 @@ Whether you drive a Tesla, Rivian, GM EV, or any Bluetooth-equipped vehicle, sha
 | **Daily & Per-Drive Hotspot Analytics** | Interactive **7D / 30D / All** daily bar chart showing estimated hotspot data used per day, day subtotals, and tap-to-expand drive breakdowns with **Download ↓ / Upload ↑** split, average rate (`MB/min`), active hotspot duration, and charging source. |
 | **Smart Battery Protection & One-Tap Override** | Protects your phone with a customizable battery limit (`10%–50%`), automatic bypass when plugged in or on a wireless charger, mid-drive low-battery pause, and a one-tap **Turn On Anyway** override when you need hotspot right now. |
 | **Quiet, Non-Intrusive Notifications** | Silent low-priority notifications stay out of your way when idle, offer a prominent **Keep Hotspot On** action during disconnect countdowns, and omit accidental one-tap pause buttons. |
+| **Pause for This Drive** | Turn Hotspot off from **Home**, the active notification, the **AutoSpot** Quick Tile, or Android's own Hotspot tile—AutoSpot keeps it off for the rest of the drive, pauses data/time tracking, and resets automatically for your next trip. |
 | **Safe On-Device Storage & Migrations** | Room SQLite (`MIGRATION_1_2`) + DataStore Preferences preserve your saved cars and drive logs across APK updates. |
 
 ---

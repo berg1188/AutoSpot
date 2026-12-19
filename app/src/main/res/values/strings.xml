@@ -31,6 +31,9 @@
     <string name="action_stop_monitor">Pause Auto-Start</string>
     <string name="action_toggle_hotspot_on">Turn Hotspot On</string>
     <string name="action_toggle_hotspot_off">Turn Hotspot Off</string>
+    <string name="action_pause_this_drive">Pause for This Drive</string>
+    <string name="action_pause_drive_short">Pause This Drive</string>
+    <string name="action_resume_hotspot">Resume Hotspot</string>
     <string name="action_add_vehicle">Add Car</string>
     <string name="action_run_self_test">Test Hotspot Toggle</string>
     <string name="action_clear_history">Clear History</string>

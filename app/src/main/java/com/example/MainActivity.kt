@@ -296,6 +296,8 @@ private fun AutoSpotAppShell(viewModel: AutoSpotViewModel) {
                                 },
                                 onCancelGrace = viewModel::cancelActiveGraceCountdown,
                                 onOverrideGuardrail = viewModel::overrideGuardrailNow,
+                                onPauseDrive = viewModel::pauseHotspotForThisDrive,
+                                onResumeDrive = viewModel::resumePausedDrive,
                                 onManualToggleHotspot = viewModel::runHotspotToggleTest,
                                 onOpenVehiclesSetup = { currentTab = AutoSpotTab.CARS },
                                 onOpenHistory = { currentTab = AutoSpotTab.HISTORY },

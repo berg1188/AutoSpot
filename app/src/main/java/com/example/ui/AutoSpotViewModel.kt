@@ -100,6 +100,8 @@ interface AutoSpotPlatformBridge {
     fun stopMonitorService(context: Context)
     fun cancelGraceCountdown(context: Context)
     fun overrideGuardrail(context: Context)
+    fun pauseDrive(context: Context)
+    fun resumeDrive(context: Context)
     suspend fun requestHotspotToggle(desiredOn: Boolean, reason: String): ToggleResult
 }
 
@@ -127,6 +129,12 @@ private object DefaultAutoSpotPlatformBridge : AutoSpotPlatformBridge {
 
     override fun overrideGuardrail(context: Context) =
         VehicleMonitorForegroundService.overrideGuardrail(context)
+
+    override fun pauseDrive(context: Context) =
+        VehicleMonitorForegroundService.pauseDrive(context)
+
+    override fun resumeDrive(context: Context) =
+        VehicleMonitorForegroundService.resumeDrive(context)
 
     override suspend fun requestHotspotToggle(desiredOn: Boolean, reason: String): ToggleResult =
         HotspotAccessibilityService.requestHotspotToggle(desiredOn = desiredOn, reason = reason)
@@ -361,6 +369,20 @@ class AutoSpotViewModel(
         }
     }
 
+    fun pauseHotspotForThisDrive() {
+        launchSafe(errorMessage = "Could not pause hotspot for this drive") {
+            bridge.pauseDrive(appContext)
+            emitMessage("Hotspot paused for this drive")
+        }
+    }
+
+    fun resumePausedDrive() {
+        launchSafe(errorMessage = "Could not resume hotspot") {
+            bridge.resumeDrive(appContext)
+            emitMessage("Resuming hotspot for this drive")
+        }
+    }
+
     fun runHotspotToggleTest(desiredOn: Boolean) {
         if (selfTestRunningFlow.value) return
         viewModelScope.launch {
@@ -515,7 +537,8 @@ class AutoSpotViewModel(
         launchSafe(errorMessage = "Could not remove $safeName") {
             repository.deleteVehicle(normalizedMac)
             LiveAutomationBus.update { current ->
-                if (current.phase == AutomationPhase.GUARDRAIL_BLOCKED &&
+                if ((current.phase == AutomationPhase.GUARDRAIL_BLOCKED ||
+                        current.phase == AutomationPhase.PAUSED_FOR_DRIVE) &&
                     current.connectedVehicleMac?.equals(normalizedMac, ignoreCase = true) == true
                 ) {
                     current.copy(

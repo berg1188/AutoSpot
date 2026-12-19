@@ -64,6 +64,14 @@ object TilePresentationResolver {
             )
         }
 
+        if (live.phase == AutomationPhase.PAUSED_FOR_DRIVE) {
+            return TilePresentation(
+                tileState = Tile.STATE_INACTIVE,
+                subtitle = "Paused (Drive)",
+                stateDescription = "Paused for this drive — tap to resume"
+            )
+        }
+
         val (subtitle, stateDesc) = when {
             live.graceRemainingSeconds != null ->
                 "Off in ${live.graceRemainingSeconds}s" to "Auto-off timer — tap to keep hotspot on"
@@ -151,6 +159,12 @@ class AutoSpotTileService : TileService() {
         when {
             state.graceRemainingSeconds != null || state.phase == AutomationPhase.GRACE_COUNTDOWN -> {
                 VehicleMonitorForegroundService.cancelGrace(this)
+            }
+            state.phase == AutomationPhase.ACTIVE && state.connectedVehicleMac != null -> {
+                VehicleMonitorForegroundService.pauseDrive(this)
+            }
+            state.phase == AutomationPhase.PAUSED_FOR_DRIVE -> {
+                VehicleMonitorForegroundService.resumeDrive(this)
             }
             state.phase == AutomationPhase.GUARDRAIL_BLOCKED -> {
                 VehicleMonitorForegroundService.overrideGuardrail(this)

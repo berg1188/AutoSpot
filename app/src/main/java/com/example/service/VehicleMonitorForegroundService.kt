@@ -198,6 +198,12 @@ class VehicleMonitorForegroundService : Service() {
                             updateIdleOngoingNotification()
                             AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                         }
+                        is ConnectOutcome.ClearedPaused -> {
+                            clearActionAlertNotification()
+                            resetBusToIdle()
+                            updateIdleOngoingNotification()
+                            AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                        }
                         is ConnectOutcome.DisabledWhileActive -> {
                             graceJob?.cancel()
                             graceJob = null
@@ -238,6 +244,7 @@ class VehicleMonitorForegroundService : Service() {
                     stateMutex.withLock {
                         finishActiveSessionLocked(SessionEndReason.SERVICE_STOPPED)
                         engine.clearBlockedState()
+                        engine.clearPausedDriveState()
                     }
                     runCatching { repository.preferences.setMonitoringEnabled(false) }
                     stopSelfSafely()
@@ -257,20 +264,13 @@ class VehicleMonitorForegroundService : Service() {
                 serviceScope.launch { handleOverrideGuardrail() }
                 return START_STICKY
             }
-            ACTION_MANUAL_END_SESSION -> {
-                serviceScope.launch {
-                    var pendingOff: PendingHotspotOffRequest? = null
-                    stateMutex.withLock {
-                        val ended = finishActiveSessionLocked(SessionEndReason.MANUAL_OFF)
-                        if (ended != null && !ended.wasWaitingForUnlockOn) {
-                            pendingOff = preparePostSessionHotspotOffLocked(
-                                ended.session.vehicleName,
-                                SessionEndReason.MANUAL_OFF
-                            )
-                        }
-                    }
-                    pendingOff?.let { executePostSessionHotspotOff(it) }
-                }
+            ACTION_PAUSE_DRIVE, ACTION_MANUAL_END_SESSION -> {
+                serviceScope.launch { handlePauseForDrive() }
+                return START_STICKY
+            }
+            ACTION_RESUME_DRIVE -> {
+                if (!startInForegroundMode()) return START_NOT_STICKY
+                serviceScope.launch { handleResumeDrive() }
                 return START_STICKY
             }
             ACTION_BT_EVENT_CONNECTED -> {
@@ -292,7 +292,8 @@ class VehicleMonitorForegroundService : Service() {
             ACTION_BT_EVENT_DISCONNECTED -> {
                 if (LiveAutomationBus.state.value.isMonitorRunning ||
                     engine.activeVehicle != null ||
-                    engine.pendingBlockedVehicleMac != null
+                    engine.pendingBlockedVehicleMac != null ||
+                    engine.pausedForDriveMac != null
                 ) {
                     if (!startInForegroundMode()) return START_NOT_STICKY
                     val mac = BluetoothEventClassifier.normalizeMac(intent.getStringExtra(EXTRA_DEVICE_MAC))
@@ -342,7 +343,9 @@ class VehicleMonitorForegroundService : Service() {
         }
         val active = engine.activeVehicle
         val currentBus = LiveAutomationBus.state.value
-        val isIdle = active == null && engine.pendingBlockedVehicleMac == null
+        val isIdle = active == null &&
+            engine.pendingBlockedVehicleMac == null &&
+            engine.pausedForDriveMac == null
 
         val notification = when {
             active != null && engine.isGraceCountdownActive -> {
@@ -375,12 +378,30 @@ class VehicleMonitorForegroundService : Service() {
                     body = "Starting phone Wi-Fi Hotspot"
                 )
             }
+            active != null && engine.isHotspotManuallyOffInSession -> {
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "${active.displayName} • Hotspot Paused",
+                    body = "Paused for this drive — tap Resume to turn back on",
+                    includeResumeDrive = true
+                )
+            }
             active != null -> {
                 buildOngoingNotification(
                     channelId = CHANNEL_MONITOR,
                     title = "Connected to ${active.displayName}",
                     body = "Hotspot active • ${formatBatteryLabel(battery.percent)}",
-                    includeEndSession = engine.autoOffSuppressedForDisconnect
+                    includeEndSession = engine.autoOffSuppressedForDisconnect,
+                    includePauseDrive = !engine.autoOffSuppressedForDisconnect
+                )
+            }
+            engine.pausedForDriveMac != null -> {
+                val name = engine.pausedForDriveVehicleName ?: currentBus.connectedVehicleName ?: "Car"
+                buildOngoingNotification(
+                    channelId = CHANNEL_MONITOR,
+                    title = "$name • Hotspot Paused",
+                    body = "Paused for this drive — tap Resume to turn back on",
+                    includeResumeDrive = true
                 )
             }
             engine.pendingBlockedVehicleMac != null -> {
@@ -442,7 +463,11 @@ class VehicleMonitorForegroundService : Service() {
                 isMonitorRunning = true,
                 isAccessibilityBound = HotspotAccessibilityService.isBound(),
                 phase = preservedPhase,
-                isHotspotActive = hotspotActive || it.hotspotObservedByTile == true,
+                isHotspotActive = if (engine.pausedForDriveMac != null || engine.isHotspotManuallyOffInSession) {
+                    hotspotActive
+                } else {
+                    hotspotActive || it.hotspotObservedByTile == true
+                },
                 batteryPercent = battery.percent,
                 isCharging = battery.isCharging,
                 chargingSource = battery.sourceLabel
@@ -619,11 +644,19 @@ class VehicleMonitorForegroundService : Service() {
             )
 
             when (outcome) {
-                is ConnectOutcome.Ignored, is ConnectOutcome.AlreadyActive -> Unit
+                is ConnectOutcome.Ignored,
+                is ConnectOutcome.AlreadyActive,
+                is ConnectOutcome.PausedForDrive -> Unit
                 is ConnectOutcome.IgnoredDisabled -> {
                     LiveAutomationBus.appendTrace("Ignored ${outcome.vehicle.displayName} (paused)")
                 }
                 is ConnectOutcome.ClearedBlocked -> {
+                    clearActionAlertNotification()
+                    resetBusToIdle()
+                    updateIdleOngoingNotification()
+                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                }
+                is ConnectOutcome.ClearedPaused -> {
                     clearActionAlertNotification()
                     resetBusToIdle()
                     updateIdleOngoingNotification()
@@ -669,7 +702,8 @@ class VehicleMonitorForegroundService : Service() {
                     updateOngoingNotification(
                         channelId = CHANNEL_MONITOR,
                         title = "Connected to ${outcome.vehicle.displayName}",
-                        body = "Session resumed • ${formatBatteryLabel(battery.percent)}"
+                        body = "Session resumed • ${formatBatteryLabel(battery.percent)}",
+                        includePauseDrive = true
                     )
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
@@ -686,7 +720,8 @@ class VehicleMonitorForegroundService : Service() {
                     updateOngoingNotification(
                         channelId = CHANNEL_MONITOR,
                         title = "Connected to ${outcome.vehicle.displayName}",
-                        body = "Hotspot active • ${formatBatteryLabel(battery.percent)}"
+                        body = "Hotspot active • ${formatBatteryLabel(battery.percent)}",
+                        includePauseDrive = true
                     )
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
@@ -784,6 +819,176 @@ class VehicleMonitorForegroundService : Service() {
                     deviceName = profile.displayName,
                     overrideStatusNote = "Manual override active for this drive"
                 )
+            }
+        }
+        pendingOn?.let { executePendingHotspotOnRequest(it) }
+    }
+
+    private suspend fun handlePauseForDrive() {
+        var pendingOff: PendingHotspotOffRequest? = null
+        var pausedVehicle: VehicleProfile? = null
+        var endedDisconnected = false
+
+        stateMutex.withLock {
+            val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
+            val outcome = engine.onPauseForCurrentDrive(
+                nowEpochMs = System.currentTimeMillis(),
+                elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+                batteryPercent = battery.percent,
+                isCharging = battery.isCharging,
+                mobileTxBytes = TrafficStats.getMobileTxBytes(),
+                mobileRxBytes = TrafficStats.getMobileRxBytes(),
+                chargingSource = battery.sourceLabel
+            )
+            when (outcome) {
+                PauseDriveOutcome.NotActive -> return@withLock
+                is PauseDriveOutcome.EndedDisconnectedSession -> {
+                    endedDisconnected = true
+                    graceJob?.cancel()
+                    graceJob = null
+                    telemetryJob?.cancel()
+                    telemetryJob = null
+                    clearActionAlertNotification()
+                    outcome.endedSession?.let { ended ->
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
+                    }
+                    if (outcome.triggerHotspotOff) {
+                        pendingOff = preparePostSessionHotspotOffLocked(
+                            outcome.vehicle.displayName,
+                            SessionEndReason.MANUAL_OFF
+                        )
+                    } else {
+                        resetBusToIdle(summary = "Drive ended for ${outcome.vehicle.displayName}")
+                        updateIdleOngoingNotification()
+                        AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    }
+                }
+                is PauseDriveOutcome.PausedForDrive -> {
+                    pausedVehicle = outcome.vehicle
+                    graceJob?.cancel()
+                    graceJob = null
+                    telemetryJob?.cancel()
+                    telemetryJob = null
+                    clearActionAlertNotification()
+                    outcome.endedSession?.let { ended ->
+                        if (ended.shouldPersist) {
+                            persistSessionSafely(ended.session)
+                        }
+                    }
+                    if (outcome.triggerHotspotOff) {
+                        pendingOff = preparePostSessionHotspotOffLocked(
+                            outcome.vehicle.displayName,
+                            SessionEndReason.MANUAL_OFF
+                        )
+                    } else {
+                        applyPausedForDriveUiLocked(outcome.vehicle)
+                    }
+                }
+            }
+        }
+
+        pendingOff?.let { req ->
+            val result = HotspotAccessibilityService.requestHotspotToggle(
+                desiredOn = false,
+                reason = "${req.vehicleName} paused for drive"
+            )
+            stateMutex.withLock {
+                val targetPaused = pausedVehicle
+                if (!endedDisconnected &&
+                    targetPaused != null &&
+                    engine.pausedForDriveMac == targetPaused.macAddress
+                ) {
+                    applyPostSessionHotspotOffResultLocked(req, result, resetIdleUi = false)
+                    applyPausedForDriveUiLocked(targetPaused)
+                } else {
+                    applyPostSessionHotspotOffResultLocked(req, result, resetIdleUi = true)
+                }
+            }
+        }
+    }
+
+    private fun applyPausedForDriveUiLocked(vehicle: VehicleProfile) {
+        val ifaceActive = PixelSystemProbes.isHotspotInterfaceActive()
+        LiveAutomationBus.appendTrace("Paused hotspot for ${vehicle.displayName} (resets next drive)")
+        LiveAutomationBus.update {
+            it.copy(
+                phase = AutomationPhase.PAUSED_FOR_DRIVE,
+                connectedVehicleMac = vehicle.macAddress,
+                connectedVehicleName = vehicle.displayName,
+                isHotspotActive = ifaceActive,
+                hotspotObservedByTile = false,
+                activeSessionStartMs = null,
+                sessionDurationSeconds = 0L,
+                sessionMobileBytesDelta = 0L,
+                sessionMobileRxBytesDelta = 0L,
+                sessionMobileTxBytesDelta = 0L,
+                graceRemainingSeconds = null,
+                graceTotalSeconds = 0,
+                guardrailStatusNote = null,
+                chargingOverrideActive = false,
+                autoOffCancelledForSession = false,
+                lastOutcomeSummary = "Hotspot paused for this drive — resets next trip"
+            )
+        }
+        updateOngoingNotification(
+            channelId = CHANNEL_MONITOR,
+            title = "${vehicle.displayName} • Hotspot Paused",
+            body = "Paused for this drive — tap Resume to turn back on",
+            includeResumeDrive = true
+        )
+        AutoSpotTileService.requestRefresh(this)
+    }
+
+    private suspend fun handleResumeDrive() {
+        var pendingOn: PendingHotspotOnRequest? = null
+        stateMutex.withLock {
+            val profile = engine.pausedForDriveMac?.let { findVehicleByMacCaseInsensitive(it) }
+            val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
+            val outcome = engine.onResumePausedDrive(
+                profile = profile,
+                batteryPercent = battery.percent,
+                isCharging = battery.isCharging,
+                chargingSource = battery.sourceLabel,
+                nowEpochMs = System.currentTimeMillis(),
+                elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+                mobileTxBytes = TrafficStats.getMobileTxBytes(),
+                mobileRxBytes = TrafficStats.getMobileRxBytes()
+            )
+            when (outcome) {
+                ResumeDriveOutcome.NotPaused -> return@withLock
+                is ResumeDriveOutcome.ResumeExistingSession -> {
+                    LiveAutomationBus.appendTrace("Resuming hotspot for ${outcome.vehicle.displayName}")
+                    LiveAutomationBus.update {
+                        it.copy(
+                            phase = AutomationPhase.TOGGLING_ON,
+                            lastOutcomeSummary = "Resuming hotspot for ${outcome.vehicle.displayName}"
+                        )
+                    }
+                    updateOngoingNotification(
+                        channelId = CHANNEL_MONITOR,
+                        title = "Connecting ${outcome.vehicle.displayName}…",
+                        body = "Resuming phone Wi-Fi Hotspot"
+                    )
+                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                    pendingOn = PendingHotspotOnRequest(
+                        profile = outcome.vehicle,
+                        expectedGeneration = engine.sessionGeneration,
+                        overrideNote = null,
+                        batteryPercent = battery.percent,
+                        reason = "${outcome.vehicle.displayName} resumed"
+                    )
+                }
+                is ResumeDriveOutcome.StartResumedSession -> {
+                    LiveAutomationBus.appendTrace("Resuming hotspot for ${outcome.vehicle.displayName}")
+                    pendingOn = prepareAllowedSessionLocked(
+                        profile = outcome.vehicle,
+                        evaluation = GuardrailEvaluation.Allowed(chargingOverrideApplied = false),
+                        battery = battery,
+                        deviceName = outcome.vehicle.displayName
+                    )
+                }
             }
         }
         pendingOn?.let { executePendingHotspotOnRequest(it) }
@@ -933,7 +1138,8 @@ class VehicleMonitorForegroundService : Service() {
                 updateOngoingNotification(
                     channelId = CHANNEL_MONITOR,
                     title = "Connected to ${profile.displayName}",
-                    body = overrideNote ?: "Hotspot active • ${formatBatteryLabel(batteryPercent)}"
+                    body = overrideNote ?: "Hotspot active • ${formatBatteryLabel(batteryPercent)}",
+                    includePauseDrive = true
                 )
             }
             is ToggleOnOutcome.WaitingForUnlock -> {
@@ -1020,6 +1226,13 @@ class VehicleMonitorForegroundService : Service() {
                 is DisconnectOutcome.ClearedBlockedVehicle -> {
                     clearActionAlertNotification()
                     resetBusToIdle()
+                    updateIdleOngoingNotification()
+                    AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                }
+                is DisconnectOutcome.ClearedPausedDrive -> {
+                    clearActionAlertNotification()
+                    LiveAutomationBus.appendTrace("Car disconnected — ready for next drive")
+                    resetBusToIdle(summary = "Drive ended — ready for next trip")
                     updateIdleOngoingNotification()
                     AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
                 }
@@ -1254,7 +1467,11 @@ class VehicleMonitorForegroundService : Service() {
                 clearActionAlertNotification()
             }
         }
-        if (resetIdleUi && engine.activeVehicle == null && engine.pendingBlockedVehicleMac == null) {
+        if (resetIdleUi &&
+            engine.activeVehicle == null &&
+            engine.pendingBlockedVehicleMac == null &&
+            engine.pausedForDriveMac == null
+        ) {
             resetBusToIdle(summary = "Drive ended for ${req.vehicleName}")
             updateIdleOngoingNotification()
             AutoSpotTileService.requestRefresh(this)
@@ -1264,33 +1481,114 @@ class VehicleMonitorForegroundService : Service() {
     private fun startTelemetryTicker() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
-            while (isActive && engine.activeVehicle != null && engine.sessionStartEpochMs > 0L) {
-                val elapsed = ((SystemClock.elapsedRealtime() - engine.sessionStartElapsedMs) / 1000L)
-                    .coerceAtLeast(0L)
-                val bytesDelta = engine.trafficTracker.sample(
-                    TrafficStats.getMobileTxBytes(),
-                    TrafficStats.getMobileRxBytes()
-                )
-                val rxDelta = engine.trafficTracker.accumulatedRxBytes
-                val txDelta = engine.trafficTracker.accumulatedTxBytes
+            while (isActive) {
+                val tx = TrafficStats.getMobileTxBytes()
+                val rx = TrafficStats.getMobileRxBytes()
                 val hotspotActive = PixelSystemProbes.isHotspotInterfaceActive()
                 if (hotspotActive) {
                     HotspotAccessibilityService.hasObservedSoftApInterface = true
                 }
                 val battery = PixelSystemProbes.readBatteryTelemetry(this@VehicleMonitorForegroundService)
+                val nowElapsed = SystemClock.elapsedRealtime()
 
-                LiveAutomationBus.update { current ->
-                    current.copy(
-                        sessionDurationSeconds = elapsed,
-                        sessionMobileBytesDelta = bytesDelta,
-                        sessionMobileRxBytesDelta = rxDelta,
-                        sessionMobileTxBytesDelta = txDelta,
-                        isHotspotActive = hotspotActive || current.hotspotObservedByTile == true,
-                        batteryPercent = battery.percent,
-                        isCharging = battery.isCharging,
-                        chargingSource = battery.sourceLabel
+                var keepGoing = true
+                stateMutex.withLock {
+                    val active = engine.activeVehicle
+                    if (active == null || engine.sessionStartEpochMs <= 0L) {
+                        keepGoing = false
+                        return@withLock
+                    }
+                    val obsChange = engine.onHotspotInterfaceObserved(
+                        interfaceActive = hotspotActive,
+                        elapsedRealtimeMs = nowElapsed,
+                        mobileTxBytes = tx,
+                        mobileRxBytes = rx
                     )
+                    val bytesDelta = engine.trafficTracker.sample(tx, rx)
+                    val rxDelta = engine.trafficTracker.accumulatedRxBytes
+                    val txDelta = engine.trafficTracker.accumulatedTxBytes
+                    val displayDuration = if (engine.sessionHotspotAutoToggled || engine.isHotspotManuallyOffInSession) {
+                        engine.currentHotspotActiveSeconds(nowElapsed)
+                    } else {
+                        ((nowElapsed - engine.sessionStartElapsedMs) / 1000L).coerceAtLeast(0L)
+                    }
+
+                    when (obsChange) {
+                        HotspotObservationChange.PAUSED_MANUALLY_OFF -> {
+                            LiveAutomationBus.appendTrace(
+                                "Hotspot turned off manually — paused tracking for this drive"
+                            )
+                            LiveAutomationBus.update { current ->
+                                current.copy(
+                                    phase = AutomationPhase.PAUSED_FOR_DRIVE,
+                                    isHotspotActive = false,
+                                    hotspotObservedByTile = false,
+                                    sessionDurationSeconds = displayDuration,
+                                    sessionMobileBytesDelta = bytesDelta,
+                                    sessionMobileRxBytesDelta = rxDelta,
+                                    sessionMobileTxBytesDelta = txDelta,
+                                    batteryPercent = battery.percent,
+                                    isCharging = battery.isCharging,
+                                    chargingSource = battery.sourceLabel,
+                                    lastOutcomeSummary = "Hotspot paused for this drive — resets next trip"
+                                )
+                            }
+                            updateOngoingNotification(
+                                channelId = CHANNEL_MONITOR,
+                                title = "${active.displayName} • Hotspot Paused",
+                                body = "Paused for this drive — tap Resume to turn back on",
+                                includeResumeDrive = true
+                            )
+                            AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                        }
+                        HotspotObservationChange.RESUMED_MANUALLY_ON -> {
+                            LiveAutomationBus.appendTrace(
+                                "Hotspot turned back on — resumed tracking for this drive"
+                            )
+                            LiveAutomationBus.update { current ->
+                                current.copy(
+                                    phase = AutomationPhase.ACTIVE,
+                                    isHotspotActive = true,
+                                    hotspotObservedByTile = true,
+                                    sessionDurationSeconds = displayDuration,
+                                    sessionMobileBytesDelta = bytesDelta,
+                                    sessionMobileRxBytesDelta = rxDelta,
+                                    sessionMobileTxBytesDelta = txDelta,
+                                    batteryPercent = battery.percent,
+                                    isCharging = battery.isCharging,
+                                    chargingSource = battery.sourceLabel,
+                                    lastOutcomeSummary = "Hotspot resumed for ${active.displayName}"
+                                )
+                            }
+                            updateOngoingNotification(
+                                channelId = CHANNEL_MONITOR,
+                                title = "Connected to ${active.displayName}",
+                                body = "Hotspot active • ${formatBatteryLabel(battery.percent)}",
+                                includePauseDrive = true
+                            )
+                            AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
+                        }
+                        HotspotObservationChange.UNCHANGED -> {
+                            LiveAutomationBus.update { current ->
+                                current.copy(
+                                    sessionDurationSeconds = displayDuration,
+                                    sessionMobileBytesDelta = bytesDelta,
+                                    sessionMobileRxBytesDelta = rxDelta,
+                                    sessionMobileTxBytesDelta = txDelta,
+                                    isHotspotActive = if (engine.isHotspotManuallyOffInSession) {
+                                        false
+                                    } else {
+                                        hotspotActive || current.hotspotObservedByTile == true
+                                    },
+                                    batteryPercent = battery.percent,
+                                    isCharging = battery.isCharging,
+                                    chargingSource = battery.sourceLabel
+                                )
+                            }
+                        }
+                    }
                 }
+                if (!keepGoing) break
                 delay(1000L)
             }
         }
@@ -1435,10 +1733,16 @@ class VehicleMonitorForegroundService : Service() {
                 engine.onPostDisconnectUnlockOffResult(result, SystemClock.elapsedRealtime())
                 if (result !is ToggleResult.WaitingForUnlock) {
                     clearActionAlertNotification()
+                    val ifaceActive = PixelSystemProbes.isHotspotInterfaceActive()
                     LiveAutomationBus.update {
-                        it.copy(isHotspotActive = PixelSystemProbes.isHotspotInterfaceActive())
+                        it.copy(
+                            isHotspotActive = ifaceActive,
+                            hotspotObservedByTile = if (ifaceActive) it.hotspotObservedByTile else false
+                        )
                     }
-                    updateIdleOngoingNotification()
+                    if (engine.activeVehicle == null && engine.pausedForDriveMac == null) {
+                        updateIdleOngoingNotification()
+                    }
                 }
                 AutoSpotTileService.requestRefresh(this@VehicleMonitorForegroundService)
             }
@@ -1638,7 +1942,9 @@ class VehicleMonitorForegroundService : Service() {
         body: String,
         includeCancelGrace: Boolean = false,
         includeEndSession: Boolean = false,
-        includeOverrideGuardrail: Boolean = false
+        includeOverrideGuardrail: Boolean = false,
+        includePauseDrive: Boolean = false,
+        includeResumeDrive: Boolean = false
     ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -1683,6 +1989,26 @@ class VehicleMonitorForegroundService : Service() {
                 builder.addAction(0, getString(R.string.action_toggle_hotspot_off), endSessionIntent)
                 builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
             }
+            includePauseDrive -> {
+                val pauseDriveIntent = PendingIntent.getService(
+                    this,
+                    106,
+                    Intent(this, VehicleMonitorForegroundService::class.java).setAction(ACTION_PAUSE_DRIVE),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                builder.addAction(0, getString(R.string.action_pause_drive_short), pauseDriveIntent)
+                builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
+            }
+            includeResumeDrive -> {
+                val resumeDriveIntent = PendingIntent.getService(
+                    this,
+                    107,
+                    Intent(this, VehicleMonitorForegroundService::class.java).setAction(ACTION_RESUME_DRIVE),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                builder.addAction(0, getString(R.string.action_resume_hotspot), resumeDriveIntent)
+                builder.addAction(0, getString(R.string.action_open_hotspot_settings), tetherPendingIntent)
+            }
             includeOverrideGuardrail -> {
                 val overrideIntent = PendingIntent.getService(
                     this,
@@ -1715,7 +2041,9 @@ class VehicleMonitorForegroundService : Service() {
         body: String,
         includeCancelGrace: Boolean = false,
         includeEndSession: Boolean = false,
-        includeOverrideGuardrail: Boolean = false
+        includeOverrideGuardrail: Boolean = false,
+        includePauseDrive: Boolean = false,
+        includeResumeDrive: Boolean = false
     ) {
         if (!PixelSystemProbes.hasNotificationPermission(this)) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -1727,7 +2055,9 @@ class VehicleMonitorForegroundService : Service() {
                 body = body,
                 includeCancelGrace = includeCancelGrace,
                 includeEndSession = includeEndSession,
-                includeOverrideGuardrail = includeOverrideGuardrail
+                includeOverrideGuardrail = includeOverrideGuardrail,
+                includePauseDrive = includePauseDrive,
+                includeResumeDrive = includeResumeDrive
             )
         )
     }
@@ -1838,6 +2168,7 @@ class VehicleMonitorForegroundService : Service() {
             chargingSource = battery.sourceLabel
         )
         engine.clearBlockedState()
+        engine.clearPausedDriveState()
         if (remaining != null && remaining.shouldPersist && ::repository.isInitialized) {
             val appScope = (application as AutoSpotApplication).applicationScope
             appScope.launch {
@@ -1891,6 +2222,8 @@ class VehicleMonitorForegroundService : Service() {
         const val ACTION_STOP = "com.example.action.STOP_MONITOR"
         const val ACTION_CANCEL_GRACE = "com.example.action.CANCEL_GRACE"
         const val ACTION_OVERRIDE_GUARDRAIL = "com.example.action.OVERRIDE_GUARDRAIL"
+        const val ACTION_PAUSE_DRIVE = "com.example.action.PAUSE_DRIVE"
+        const val ACTION_RESUME_DRIVE = "com.example.action.RESUME_DRIVE"
         const val ACTION_MANUAL_END_SESSION = "com.example.action.MANUAL_END_SESSION"
         const val ACTION_BT_EVENT_CONNECTED = "com.example.action.BT_CONNECTED"
         const val ACTION_BT_EVENT_DISCONNECTED = "com.example.action.BT_DISCONNECTED"
@@ -1961,6 +2294,30 @@ class VehicleMonitorForegroundService : Service() {
                 .setAction(ACTION_CANCEL_GRACE)
             try {
                 appContext.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun pauseDrive(context: Context) {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, VehicleMonitorForegroundService::class.java)
+                .setAction(ACTION_PAUSE_DRIVE)
+            try {
+                appContext.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun resumeDrive(context: Context) {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, VehicleMonitorForegroundService::class.java)
+                .setAction(ACTION_RESUME_DRIVE)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
             } catch (_: Exception) {
             }
         }
